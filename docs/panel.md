@@ -44,11 +44,11 @@ rounding at fractional display scales inside the native text clipping box.
 which open the settings, and **退出**. When a newer release is known, its
 version shows beside them.
 
-**Settings.** The shortcuts open a page with every provider on or off, the
-menu bar mode (all providers, or the two with the least left), the language
-(system, 中文, English), a launch-at-login switch, and the two optional
-alerts (under 15%, back to full). The window scrolls, so the page fits a
-small panel.
+**Settings.** The shortcuts open a page where every provider has two
+switches: **面板** for the panel, **菜单栏** for the menu bar (all enabled
+providers by default). Below them are the language (system, 中文, English),
+a launch-at-login switch, and the two optional alerts (under 15%, back to
+full). The window scrolls, so the page fits a small panel.
 
 **First moments.** Before the first answer the list shows a skeleton with
 `正在读取额度…`; when no provider is on (or none is signed in), it shows a

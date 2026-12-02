@@ -34,8 +34,9 @@ signed in, keeps the numbers in memory, and stays out of the way.
 - **Yours to trim.** Show only the providers you use; the choice is saved and
   hidden providers are never fetched. Everything is also switchable from the
   panel's own settings, no right-click hunting.
-- **Fits a notch.** The menu bar can show every provider or just the two with
-  the least left; a red dot marks anything under 15%.
+- **Fits a notch.** Pick which providers the menu bar carries (every enabled
+  one by default), independently of the panel; a red dot sits under anything
+  under 15%.
 - **Speaks two languages.** English when the system asks for it, Chinese
   otherwise (and a switch in the panel).
 - **Quiet but useful.** Optional alerts when a limit falls under 15% or a
@@ -141,7 +142,7 @@ opens that way next time. The panel's settings write the rest:
 
 ```json
 "panel": { "width": 686, "height": 371 },
-"menuBar": "compact",          // all (default), or the two with the least left
+"menuBar": ["cc", "cx"],       // defaults to every enabled provider
 "language": "en",              // auto (default), zh, en
 "notify": { "low": true, "reset": true }  // under 15%, back to full
 ```

@@ -21,20 +21,10 @@ use objc2_app_kit::{
     NSParagraphStyleAttributeName, NSTextAlignment, NSView,
 };
 use objc2_foundation::{NSMutableAttributedString, NSPoint, NSRange, NSSize, NSString};
-use std::cell::RefCell;
-
-thread_local! {
-    /// The last title drawn: re-styling an unchanged item only makes the menu
-    /// bar flicker.
-    static LAST: RefCell<Option<String>> = const { RefCell::new(None) };
-}
 
 /// Applies `title` (two lines, a `\n` between them) to the app's status item.
 /// A `●` in it marks a provider under 15% and is drawn red.
 pub fn apply(title: &str) {
-    if LAST.with(|last| last.borrow().as_deref() == Some(title)) {
-        return;
-    }
     let Some(mtm) = MainThreadMarker::new() else {
         return;
     };
@@ -45,7 +35,6 @@ pub fn apply(title: &str) {
         };
         if let Some(button) = find_button(&content) {
             style(&button, title);
-            LAST.with(|last| *last.borrow_mut() = Some(title.to_owned()));
             return;
         }
     }

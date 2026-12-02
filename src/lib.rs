@@ -191,7 +191,14 @@ pub fn App() -> impl IntoElement {
     // the platform's `closeOnBlur` does this instead.
     #[cfg(target_os = "macos")]
     effect(move || {
-        if lifecycle() == Lifecycle::Active || store.pinned.get() {
+        if lifecycle() == Lifecycle::Active {
+            // Waking or coming back from another app: the status item's
+            // image may have gone with the old appearance; draw it again.
+            let title = macos_tray_title(store);
+            drop(run_on_main_thread(move || macos_tray::apply(&title)));
+            return;
+        }
+        if store.pinned.get() {
             return;
         }
         set_timeout(Duration::from_millis(400), move || {
@@ -573,12 +580,6 @@ fn save_config(store: Store, config: config::Config) {
     store.config.set(config);
 }
 
-fn set_menu_bar(store: Store, mode: config::MenuBarMode) {
-    let mut config = store.config.get();
-    config.set_menu_bar(mode);
-    save_config(store, config);
-}
-
 fn set_notify(store: Store, notify: config::Notify) {
     let mut config = store.config.get();
     config.set_notify(notify);
@@ -602,6 +603,9 @@ fn set_language(store: Store, language: config::Language) {
 
 /// Brings the panel forward, opening it when it is closed.
 fn show_panel(store: Store) {
+    // A second launch is also a chance to put a status item that the menu
+    // bar hid or cleared back.
+    set_tray_menu(store);
     if let Some(panel) = PANEL.with(|slot| slot.borrow().clone()) {
         if panel.state().map(|state| state.visible).unwrap_or(false) {
             panel.focus();
@@ -765,27 +769,74 @@ fn shown_providers(store: Store) -> Vec<&'static quota::Provider> {
     let mut shown: Vec<&'static quota::Provider> = quota::PROVIDERS
         .iter()
         .filter(|provider| config.enabled(provider.id))
+        .filter(|provider| config.menu_bar_shows(provider.short))
         .collect();
-    if config.menu_bar() == config::MenuBarMode::Compact && shown.len() > 2 {
-        let sources = store.sources.get();
-        let left = |provider: &&quota::Provider| {
-            sources
-                .iter()
-                .find(|source| source.short == provider.short)
-                .and_then(Source::headline)
-                .unwrap_or(f64::MAX)
-        };
-        shown.sort_by(|a, b| left(a).total_cmp(&left(b)));
-        shown.truncate(2);
-        shown.sort_by_key(|provider| quota::Provider::position(provider.short));
+    // A choice that names only disabled providers would leave no item at
+    // all: every enabled provider is the safer fallback.
+    if shown.is_empty() {
+        shown = quota::PROVIDERS
+            .iter()
+            .filter(|provider| config.enabled(provider.id))
+            .collect();
     }
     shown
+}
+
+fn menu_bar_menu(store: Store) -> MenuItem {
+    let config = store.config.get();
+    let enabled: Vec<&quota::Provider> = quota::PROVIDERS
+        .iter()
+        .filter(|provider| config.enabled(provider.id))
+        .collect();
+    let mut items = vec![
+        MenuItem::new(tr("显示全部", "Show all")).on_select(move || {
+            let mut config = store.config.get();
+            config.clear_menu_bar();
+            save_config(store, config);
+        }),
+    ];
+    items.push(MenuItem::separator());
+    for provider in enabled {
+        let on = config.menu_bar_shows(provider.short);
+        items.push(
+            MenuItem::new(format!("{}  {}", provider.short, provider.title))
+                .checked(on)
+                .on_select(move || set_menu_bar_provider(store, provider.short, !on)),
+        );
+    }
+    MenuItem::submenu(tr("菜单栏", "Menu bar"), items)
+}
+
+/// Puts one provider in or out of the menu bar, starting from "everything"
+/// when there is no explicit choice yet.
+fn set_menu_bar_provider(store: Store, short: &'static str, on: bool) {
+    let mut config = store.config.get();
+    if config.menu_bar_default() {
+        let shorts: Vec<&'static str> = quota::PROVIDERS
+            .iter()
+            .filter(|provider| config.enabled(provider.id))
+            .map(|provider| provider.short)
+            .collect();
+        for short in shorts {
+            config.set_menu_bar_short(short, true);
+        }
+    }
+    config.set_menu_bar_short(short, on);
+    // Everything enabled is the default: keep the file (and the choice) small.
+    let all = quota::PROVIDERS
+        .iter()
+        .filter(|provider| config.enabled(provider.id))
+        .all(|provider| config.menu_bar_shows(provider.short));
+    if all {
+        config.clear_menu_bar();
+    }
+    save_config(store, config);
 }
 
 fn provider_menu(store: Store) -> MenuItem {
     let config = store.config.get();
     MenuItem::submenu(
-        "显示",
+        tr("显示", "Show"),
         quota::PROVIDERS
             .iter()
             .map(|provider| {
@@ -842,20 +893,27 @@ fn set_tray_menu(store: Store) {
             ))
             .on_click(move |event| toggle_panel(store, event.bounds, false))
             .menu([
-                MenuItem::new("刷新").on_select(move || refresh(store)),
+                MenuItem::new(tr("刷新", "Refresh")).on_select(move || refresh(store)),
                 provider_menu(store),
-                MenuItem::new("面板").on_select(move || toggle_panel(store, None, false)),
+                menu_bar_menu(store),
+                MenuItem::new(tr("面板", "Panel"))
+                    .on_select(move || toggle_panel(store, None, false)),
                 MenuItem::separator(),
-                MenuItem::new("退出").on_select(quit),
+                MenuItem::new(tr("退出", "Quit")).on_select(quit),
             ]),
     );
     // NSH sets the two-line title and transparent icon first; AppKit gets
     // the compact monospaced, right-aligned, icon-less item right after.
+    // The AppKit item is restyled twice: once right after NSH's update,
+    // once after its icon load (which draws over the image) can finish.
     #[cfg(target_os = "macos")]
-    set_timeout(Duration::from_millis(80), move || {
-        // The task is queued; dropping the future only drops its result.
-        drop(run_on_main_thread(move || macos_tray::apply(&macos_title)));
-    });
+    for delay in [60_u64, 320] {
+        let title = macos_title.clone();
+        set_timeout(Duration::from_millis(delay), move || {
+            // The task is queued; dropping the future only drops its result.
+            drop(run_on_main_thread(move || macos_tray::apply(&title)));
+        });
+    }
 }
 
 fn panel_close_on_blur(pinned: bool) -> bool {
@@ -1580,29 +1638,51 @@ fn settings_body(store: Store) -> impl IntoElement {
         .gap(px(10.0))
         .child(section_title(tr("来源", "Providers")))
         .children(quota::PROVIDERS.iter().map(|provider| {
-            toggle_row(
-                provider.title,
-                move || store.config.get().enabled(provider.id),
-                move || set_provider(store, provider.id, !store.config.get().enabled(provider.id)),
-            )
-        }))
-        .child(divider())
-        .child(section_title(tr("菜单栏", "Menu bar")))
-        .child(
             view()
                 .flex_row()
-                .gap(px(6.0))
-                .child(choice(
-                    tr("全部", "All"),
-                    move || store.config.get().menu_bar() == config::MenuBarMode::All,
-                    move || set_menu_bar(store, config::MenuBarMode::All),
-                ))
-                .child(choice(
-                    tr("紧凑", "Compact"),
-                    move || store.config.get().menu_bar() == config::MenuBarMode::Compact,
-                    move || set_menu_bar(store, config::MenuBarMode::Compact),
-                )),
-        )
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    text(provider.title)
+                        .text_size(px(11.0))
+                        .text_color(move || theme().foreground),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(choice(
+                            tr("面板", "Panel"),
+                            move || store.config.get().enabled(provider.id),
+                            move || {
+                                set_provider(
+                                    store,
+                                    provider.id,
+                                    !store.config.get().enabled(provider.id),
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || store.config.get().enabled(provider.id),
+                            move || {
+                                choice(
+                                    tr("菜单栏", "Menu bar"),
+                                    move || store.config.get().menu_bar_shows(provider.short),
+                                    move || {
+                                        let on = store.config.get().menu_bar_shows(provider.short);
+                                        set_menu_bar_provider(store, provider.short, !on)
+                                    },
+                                )
+                            },
+                        ))
+                        .child(when(
+                            move || !store.config.get().enabled(provider.id),
+                            move || choice_muted(tr("菜单栏", "Menu bar")),
+                        )),
+                )
+        }))
         .child(divider())
         .child(section_title(tr("语言", "Language")))
         .child(
@@ -1724,29 +1804,47 @@ fn toggle_row(
         )
 }
 
+/// A pill that reads as unavailable (the provider is off).
+fn choice_muted(label: &'static str) -> impl IntoElement {
+    view()
+        .px(px(9.0))
+        .py(px(4.0))
+        .rounded(px(6.0))
+        .bg(move || theme().muted)
+        .child(
+            text(label)
+                .text_size(px(10.0))
+                .text_color(move || theme().muted_foreground),
+        )
+}
+
 /// A labelled pill: highlighted when `selected` is true.
 fn choice(
     label: &'static str,
     selected: impl Fn() -> bool + 'static,
     press: impl Fn() + 'static,
 ) -> impl IntoElement {
+    let selected: Rc<dyn Fn() -> bool> = Rc::new(selected);
+    let (bg_selected, text_selected) = (Rc::clone(&selected), selected);
     view()
         .px(px(9.0))
         .py(px(4.0))
         .rounded(px(6.0))
         .bg(move || {
-            if selected() {
+            if bg_selected() {
                 theme().secondary
             } else {
                 theme().muted
             }
         })
         .on_press(press)
-        .child(
-            text(label)
-                .text_size(px(10.0))
-                .text_color(move || theme().secondary_foreground),
-        )
+        .child(text(label).text_size(px(10.0)).text_color(move || {
+            if text_selected() {
+                theme().secondary_foreground
+            } else {
+                theme().muted_foreground
+            }
+        }))
 }
 
 fn metric_row(metric: &quota::Metric) -> impl IntoElement {

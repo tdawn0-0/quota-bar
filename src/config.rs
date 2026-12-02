@@ -29,16 +29,6 @@ fn seen() -> std::sync::MutexGuard<'static, Option<String>> {
     SEEN.lock().unwrap_or_else(|error| error.into_inner())
 }
 
-/// What the menu bar shows when several providers are on.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum MenuBarMode {
-    /// Every enabled provider, two lines.
-    #[default]
-    All,
-    /// The two with the least left, so the item fits beside a notch.
-    Compact,
-}
-
 /// The panel's language.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Language {
@@ -82,7 +72,8 @@ pub struct Config {
     /// being written to the file: installing one later finds it on again.
     hidden: BTreeSet<String>,
     panel: Option<PanelSize>,
-    menu_bar: MenuBarMode,
+    /// The providers the menu bar shows, by short; empty means all enabled.
+    menu_bar: BTreeSet<String>,
     language: Language,
     notify: Notify,
 }
@@ -120,12 +111,28 @@ impl Config {
         self.panel = Some(size);
     }
 
-    pub fn menu_bar(&self) -> MenuBarMode {
-        self.menu_bar
+    /// Whether the menu bar shows this provider (`short`). An empty choice
+    /// shows every enabled provider.
+    pub fn menu_bar_shows(&self, short: &str) -> bool {
+        self.menu_bar.is_empty() || self.menu_bar.contains(short)
     }
 
-    pub fn set_menu_bar(&mut self, mode: MenuBarMode) {
-        self.menu_bar = mode;
+    /// No explicit choice: every enabled provider is in the menu bar.
+    pub fn menu_bar_default(&self) -> bool {
+        self.menu_bar.is_empty()
+    }
+
+    pub fn clear_menu_bar(&mut self) {
+        self.menu_bar.clear();
+    }
+
+    /// Adds or removes one provider's two-letter label.
+    pub fn set_menu_bar_short(&mut self, short: &str, on: bool) {
+        if on {
+            self.menu_bar.insert(short.to_owned());
+        } else {
+            self.menu_bar.remove(short);
+        }
     }
 
     pub fn language(&self) -> Language {
@@ -226,8 +233,8 @@ impl Config {
         if let Some(panel) = self.panel {
             value["panel"] = json!({ "width": panel.width, "height": panel.height });
         }
-        if self.menu_bar == MenuBarMode::Compact {
-            value["menuBar"] = json!("compact");
+        if !self.menu_bar.is_empty() {
+            value["menuBar"] = json!(self.menu_bar.iter().collect::<Vec<_>>());
         }
         match self.language {
             Language::Auto => {}
@@ -243,12 +250,21 @@ impl Config {
     fn parse(text: &str) -> Result<Self, String> {
         let value: Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let mut config = Self::default();
-        if let Some(mode) = value.get("menuBar") {
-            config.menu_bar = match mode.as_str() {
-                Some("all") => MenuBarMode::All,
-                Some("compact") => MenuBarMode::Compact,
-                _ => return Err("menuBar is not \"all\" or \"compact\"".to_owned()),
-            };
+        if let Some(menu_bar) = value.get("menuBar") {
+            match menu_bar {
+                // The array is the choice; the old `"all"` / `"compact"`
+                // strings mean the default (every enabled provider).
+                Value::Array(shorts) => {
+                    for short in shorts {
+                        let Some(short) = short.as_str() else {
+                            return Err("menuBar holds something that is not a string".to_owned());
+                        };
+                        config.set_menu_bar_short(short, true);
+                    }
+                }
+                Value::String(_) | Value::Null => {}
+                _ => return Err("menuBar is not a list of provider labels".to_owned()),
+            }
         }
         if let Some(language) = value.get("language") {
             config.language = match language.as_str() {
@@ -418,6 +434,26 @@ mod tests {
         assert!(!text.contains("antigravity"));
         // Installing the tool later finds it on again.
         assert!(Config::parse(&text).unwrap().enabled("antigravity"));
+    }
+
+    #[test]
+    fn the_menu_bar_choice_is_saved_and_read_back() {
+        let mut config = Config::default();
+        assert!(config.menu_bar_shows("cc"));
+        config.set_menu_bar_short("cc", true);
+        config.set_menu_bar_short("cx", true);
+        assert!(config.menu_bar_shows("cc"));
+        assert!(!config.menu_bar_shows("oc"));
+        let text = serde_json::to_string(&config.to_json()).unwrap();
+        let back = Config::parse(&text).unwrap();
+        assert!(back.menu_bar_shows("cx"));
+        assert!(!back.menu_bar_shows("oc"));
+        // The old string form still opens the menu bar to everything.
+        assert!(
+            Config::parse(r#"{"menuBar":"compact"}"#)
+                .unwrap()
+                .menu_bar_shows("anything")
+        );
     }
 
     #[test]
