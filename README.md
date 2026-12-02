@@ -113,7 +113,8 @@ $XDG_DATA_HOME/bar.jyeu.quota/config.json                  # Linux
 
 `QUOTA_BAR_CONFIG` overrides the path. A provider the file does not mention is
 shown only when it is detected on this machine: its CLI is on the usual paths
-(`~/.local/bin`, Homebrew, `/usr/local/bin`, `PATH`), or its login file exists
+(`~/.local/bin`, `~/.opencode/bin`, Homebrew, nvm, bun, volta, pnpm, mise,
+`/usr/local/bin`, `PATH`), or its login file exists
 (`~/.codex/auth.json`, `~/.grok/auth.json`, Cursor's `state.vscdb`). A missing
 tool therefore starts hidden instead of showing an error, while an entry in
 the file always wins:

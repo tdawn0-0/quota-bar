@@ -2,6 +2,7 @@
 
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::{ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::Arc;
@@ -146,9 +147,8 @@ impl Provider {
 fn run(program: &str, args: &[&str]) -> Result<String, String> {
     // A CLI that hung (a network stall, an update prompt, an interactive
     // login) must not leave the app busy forever.
-    let mut child = Command::new(program)
+    let mut child = command(program)
         .args(args)
-        .env("NO_COLOR", "1")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -225,32 +225,109 @@ fn home(relative: &str) -> String {
     format!("{dir}/{relative}")
 }
 
-/// Where a CLI usually lives, for a GUI app launched with a small `PATH`.
-/// The bare name lets `Command` fall back to `PATH`.
+/// A CLI ready to run: no color, and a `PATH` that also holds the usual
+/// install locations. A GUI app started from Finder or as a login item gets
+/// launchd's `/usr/bin:/bin:/usr/sbin:/sbin`, where an npm launcher's
+/// `#!/usr/bin/env node` finds no `node`.
+fn command(program: &str) -> Command {
+    let mut command = Command::new(program);
+    command.env("NO_COLOR", "1");
+    let mut dirs = Vec::new();
+    // A program given by path (`CODEX_BIN`) may need its own siblings.
+    if let Some(parent) = std::path::Path::new(program)
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        dirs.push(parent.to_path_buf());
+    }
+    dirs.extend(search_dirs());
+    if let Ok(path) = std::env::join_paths(dedup(dirs)) {
+        command.env("PATH", path);
+    }
+    command
+}
+
+/// Where CLIs are looked for, in order: the usual install locations that
+/// exist on this machine, then the inherited `PATH`, then the system dirs.
+fn search_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from);
+    search_dirs_in(home.as_deref(), std::env::var_os("PATH"))
+}
+
+fn search_dirs_in(home: Option<&Path>, path: Option<std::ffi::OsString>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = home {
+        for relative in [
+            ".local/bin",
+            ".opencode/bin",
+            ".claude/local",
+            ".npm-global/bin",
+            ".bun/bin",
+            ".volta/bin",
+            ".local/share/pnpm",
+            "Library/pnpm",
+            ".local/share/fnm/aliases/default/bin",
+            "Library/Application Support/fnm/aliases/default/bin",
+            ".local/share/mise/shims",
+            ".asdf/shims",
+            ".cargo/bin",
+        ] {
+            dirs.push(home.join(relative));
+        }
+        dirs.extend(nvm_bins(home));
+    }
+    for dir in ["/opt/homebrew/bin", "/usr/local/bin"] {
+        dirs.push(PathBuf::from(dir));
+    }
+    let mut dirs: Vec<PathBuf> = dirs.into_iter().filter(|dir| dir.is_dir()).collect();
+    if let Some(path) = path {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    for dir in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        dirs.push(PathBuf::from(dir));
+    }
+    dedup(dirs)
+}
+
+/// nvm's node versions, newest first: a CLI installed with `npm i -g` lives
+/// beside the node it was installed with.
+fn nvm_bins(home: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(home.join(".nvm/versions/node")) else {
+        return Vec::new();
+    };
+    let mut versions: Vec<(Vec<u64>, PathBuf)> = entries
+        .filter_map(Result::ok)
+        .map(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let version = name
+                .trim_start_matches('v')
+                .split('.')
+                .map(|part| part.parse().unwrap_or(0))
+                .collect();
+            (version, entry.path().join("bin"))
+        })
+        .collect();
+    versions.sort_by(|a, b| b.0.cmp(&a.0));
+    versions.into_iter().map(|(_, bin)| bin).collect()
+}
+
+fn dedup(dirs: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut seen = std::collections::HashSet::new();
+    dirs.into_iter()
+        .filter(|dir| !dir.as_os_str().is_empty() && seen.insert(dir.clone()))
+        .collect()
+}
+
+/// The CLI's full path, searched the way [`command`] sets `PATH`. `None`
+/// when it is not installed.
 fn find_program(name: &str) -> Option<String> {
-    let candidates = [
-        home(&format!(".local/bin/{name}")),
-        format!("/opt/homebrew/bin/{name}"),
-        format!("/usr/local/bin/{name}"),
-        format!("/usr/bin/{name}"),
-        home(&format!(".npm-global/bin/{name}")),
-        home(&format!(".bun/bin/{name}")),
-        home(&format!(".volta/bin/{name}")),
-        home(&format!(".local/share/pnpm/{name}")),
-    ];
-    for candidate in candidates {
-        if std::path::Path::new(&candidate).is_file() {
-            return Some(candidate);
-        }
-    }
-    let paths = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&paths) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate.to_string_lossy().into_owned());
-        }
-    }
-    None
+    search_dirs()
+        .into_iter()
+        .map(|dir| dir.join(name))
+        .find(|candidate| candidate.is_file())
+        .map(|candidate| candidate.to_string_lossy().into_owned())
 }
 
 fn program(name: &str) -> String {
@@ -756,9 +833,8 @@ fn codex_credits(credits: Option<&Value>) -> Option<String> {
 /// Asks a fresh app server for the same snapshot over JSON-RPC. It never
 /// starts a turn; it only initializes, reads the rate limits, and exits.
 fn collect_codex_cli() -> Result<(Vec<Metric>, String), String> {
-    let mut child = Command::new(codex_program())
+    let mut child = command(&codex_program())
         .args(["app-server", "--listen", "stdio://"])
-        .env("NO_COLOR", "1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -1512,6 +1588,56 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_dirs_cover_installers_and_keep_path_order() {
+        let home = std::env::temp_dir().join(format!("quota-bar-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        for dir in [
+            ".opencode/bin",
+            ".nvm/versions/node/v9.11.2/bin",
+            ".nvm/versions/node/v22.3.0/bin",
+            ".nvm/versions/node/v18.20.1/bin",
+        ] {
+            std::fs::create_dir_all(home.join(dir)).unwrap();
+        }
+        let dirs = search_dirs_in(Some(&home), Some("/custom/bin:/usr/bin".into()));
+        let _ = std::fs::remove_dir_all(&home);
+
+        let index = |dir: &Path| dirs.iter().position(|d| d == dir);
+        assert!(index(&home.join(".opencode/bin")).is_some());
+        // A missing install location is left out.
+        assert!(index(&home.join(".bun/bin")).is_none());
+        // nvm: newest version first, by number rather than by name.
+        let v22 = index(&home.join(".nvm/versions/node/v22.3.0/bin")).unwrap();
+        let v18 = index(&home.join(".nvm/versions/node/v18.20.1/bin")).unwrap();
+        let v9 = index(&home.join(".nvm/versions/node/v9.11.2/bin")).unwrap();
+        assert!(v22 < v18 && v18 < v9);
+        // The inherited PATH follows, then the system dirs, each once.
+        let custom = index(Path::new("/custom/bin")).unwrap();
+        assert!(v9 < custom);
+        assert_eq!(
+            dirs.iter().filter(|d| *d == Path::new("/usr/bin")).count(),
+            1
+        );
+        assert_eq!(dirs.last().map(PathBuf::as_path), Some(Path::new("/sbin")));
+    }
+
+    #[test]
+    fn a_command_gets_the_search_path() {
+        let path = command("/opt/tools/codex")
+            .get_envs()
+            .find(|(key, _)| *key == "PATH")
+            .and_then(|(_, value)| value)
+            .map(|value| value.to_owned())
+            .unwrap();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(
+            dirs.first().map(PathBuf::as_path),
+            Some(Path::new("/opt/tools"))
+        );
+        assert!(dirs.iter().any(|dir| dir == Path::new("/usr/bin")));
+    }
 
     #[test]
     fn local_offset_matches_the_system_clock() {
