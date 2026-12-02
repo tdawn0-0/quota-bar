@@ -57,6 +57,43 @@ docs/                screenshots and guides
    panel's language when they are shown. A countdown is worked out then, so
    numbers kept after a failed fetch never show a stale one.
 
+
+## Releasing
+
+A tag on master releases that version; the version comes from the tag, so
+`nsh.json` does not need changing first. A tag with a suffix (`v1.2.0-rc.1`)
+makes a prerelease, which the in-app update hint does not see.
+
+```sh
+git tag v1.2.0 && git push origin master v1.2.0
+```
+
+`.github/workflows/release.yml` then:
+
+- **macOS (arm64):** runs fmt, clippy and the tests, packages the app with
+  `nsh package` (`scripts/package-macos.sh`), signs it with the Developer ID,
+  notarizes and staples the app and the disk image.
+- **Linux (x86_64, Ubuntu 24.04):** runs the same checks and packages the
+  `cargo build --release` binary (`scripts/package-linux.sh`). Not `nsh
+  package`: its generated runner neither starts from `src/main.rs` (the
+  display-scale fix, the single-instance lock) nor links the patched
+  `vendor/nsh-platform-linux`.
+- publishes both, with SHA-256 checksums, as a GitHub release.
+
+The signing secrets live in the repository's `release` environment, which
+only `v*` tags can use. Set them up once, or again when the certificate or
+the app-specific password changes:
+
+```sh
+scripts/setup-release-secrets.sh --p12 developer-id.p12 \
+    --apple-id <apple id> --team-id <team id>
+```
+
+It checks the certificate and the Apple ID with Apple before sending GitHub
+anything, and asks for the passwords instead of taking them as arguments.
+Keep `NSH_VERSION` in the workflow at the nsh crates' version in
+`Cargo.toml`.
+
 ## Debug switches
 
 | Variable | Effect |

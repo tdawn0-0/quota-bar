@@ -5,7 +5,11 @@
 #
 #   scripts/package-macos.sh
 #   CODESIGN_IDENTITY="Developer ID Application: … (TEAMID)" \
-#   NOTARY_PROFILE=quota-bar scripts/package-macos.sh
+#   NOTARY_PROFILE=quota-bar DMG_PATH=.nsh/out/QuotaBar.dmg scripts/package-macos.sh
+#
+# NOTARY_KEYCHAIN names the keychain holding the notarytool profile when it
+# is not the login keychain (CI). With DMG_PATH the disk image is signed and
+# notarized too, so neither the image nor the app inside makes macOS warn.
 set -eu
 
 cd "$(dirname "$0")/.."
@@ -39,10 +43,18 @@ if [ -n "${NOTARY_PROFILE:-}" ]; then
     mkdir -p .nsh/out/notarize
     ditto -c -k --keepParent "$APP" .nsh/out/notarize/QuotaBar.zip
     xcrun notarytool submit .nsh/out/notarize/QuotaBar.zip \
-        --keychain-profile "$NOTARY_PROFILE" --wait
+        --keychain-profile "$NOTARY_PROFILE" ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --wait
     xcrun stapler staple "$APP"
 fi
 
 if [ -n "${DMG_PATH:-}" ]; then
     hdiutil create -volname "Quota Bar" -srcfolder "$APP" -ov -format UDZO "$DMG_PATH"
+    if [ -n "${CODESIGN_IDENTITY:-}" ]; then
+        codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH"
+    fi
+    if [ -n "${NOTARY_PROFILE:-}" ]; then
+        xcrun notarytool submit "$DMG_PATH" \
+            --keychain-profile "$NOTARY_PROFILE" ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --wait
+        xcrun stapler staple "$DMG_PATH"
+    fi
 fi

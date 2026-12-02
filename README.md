@@ -60,6 +60,11 @@ so, and the other providers keep working. See
 
 ## Install
 
+Download the latest release from
+[Releases](https://github.com/tdawn0-0/quota-bar/releases/latest): a signed
+and notarized disk image for Apple silicon Macs, and a tarball for Linux
+x86_64 (see its `README.txt` for the packages it needs).
+
 From source — one command to try it:
 
 ```sh
@@ -188,6 +193,14 @@ Debug switches for development and screenshots:
 | `QUOTA_BAR_NO_UPDATE=1` | Skip the GitHub release check |
 | `QUOTA_BAR_DEBUG=1` | Print the providers detection left enabled and the tray title |
 | `QUOTA_BAR_FORCE_CRITICAL=1` | Draw every provider's red dot (macOS menu bar layout) |
+
+Releases are built by CI: push a tag on master and
+`.github/workflows/release.yml` tests, packages, signs, notarizes and
+publishes it.
+
+```sh
+git tag v1.2.0 && git push origin master v1.2.0
+```
 
 More in [docs/development.md](docs/development.md).
 

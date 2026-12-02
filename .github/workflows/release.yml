@@ -1,0 +1,310 @@
+name: release
+
+# Pushing a tag on master, as v1.2.0, releases that version: macOS arm64 and
+# Linux x86_64 are checked and packaged in parallel. macOS is signed with the
+# Developer ID and notarized (disk image); Linux is the cargo-built binary in
+# a tarball with a .sha256. A tag with a suffix, as v1.2.0-rc.1, makes a
+# prerelease that the app's update hint (releases/latest) does not see. The
+# version comes from the tag, so nsh.json does not need changing first.
+#
+#   git tag v1.2.0 && git push origin master v1.2.0
+#
+# scripts/setup-release-secrets.sh puts the Apple signing and notarizing
+# secrets in the "release" environment, which only v* tags can use. The macOS
+# job cannot start until that environment allows the tag.
+on:
+  push:
+    tags:
+      - 'v[0-9]*'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The nsh CLI that packages the macOS app; keep it at the nsh crates'
+  # version in Cargo.toml.
+  NSH_VERSION: v0.5.0
+
+jobs:
+  build-macos:
+    runs-on: macos-26
+    timeout-minutes: 90
+    # Holds the secrets, and hands them only to the tags above.
+    environment: release
+    steps:
+      # Pinned to a commit: this job can use the signing certificate.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # All the history, to tell whether the tag is on master.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$TAG is not a version, as v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          # An annotated tag's object is not the commit. Peel it.
+          commit=$(git rev-parse "${GITHUB_SHA}^{commit}")
+          if ! git merge-base --is-ancestor "$commit" origin/master; then
+            echo "::error::$TAG is not on master. Push master too: git push origin master $TAG"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG has been released already"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: install Rust
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+          cargo --version
+
+      - name: install nsh
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/longbridge/nsh/releases/download/$NSH_VERSION/install.sh" | NSH_VERSION="$NSH_VERSION" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/nsh" --version
+
+      # Before the certificate is on the machine.
+      - name: test
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: set the version
+        run: |
+          set -euo pipefail
+          jq --arg version "$VERSION" '.version = $version' nsh.json > nsh.json.new
+          mv nsh.json.new nsh.json
+
+      - name: install the signing certificate
+        env:
+          MACOS_CERTIFICATE_P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for name in MACOS_CERTIFICATE_P12 MACOS_CERTIFICATE_PASSWORD APPLE_ID APPLE_APP_PASSWORD APPLE_TEAM_ID; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::The secret $name is missing from the release environment: run scripts/setup-release-secrets.sh"
+              exit 1
+            fi
+          done
+          keychain=$RUNNER_TEMP/signing.keychain-db
+          password=$(openssl rand -base64 32)
+          echo "::add-mask::$password"
+          umask 077
+          printf '%s' "$MACOS_CERTIFICATE_P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          # The authority of a Developer ID certificate, should the machine lack it.
+          curl -fsSL https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer -o "$RUNNER_TEMP/authority.cer"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          # No -t: that imports the certificate and leaves the private key out,
+          # so codesign later finds nothing it can sign with.
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" \
+            -P "$MACOS_CERTIFICATE_PASSWORD" -f pkcs12 \
+            -T /usr/bin/codesign -T /usr/bin/security
+          # The runner usually has this intermediate already; a second copy
+          # stops the import, and the certificate is trusted without it.
+          security import "$RUNNER_TEMP/authority.cer" -k "$keychain" || true
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain"
+          security default-keychain -s "$keychain"
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/authority.cer"
+          # The certificate's SHA-1, which is not a secret, names the identity.
+          identity=$(security find-identity -v -p codesigning "$keychain" | awk '/Developer ID Application/ { print $2; exit }')
+          if [ -z "$identity" ]; then
+            echo "::error::No Developer ID Application identity in the certificate"
+            exit 1
+          fi
+          xcrun notarytool store-credentials quota-bar \
+            --keychain "$keychain" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" \
+            --no-validate
+          {
+            echo "KEYCHAIN_PATH=$keychain"
+            echo "KEYCHAIN_PASSWORD=$password"
+            echo "CODESIGN_IDENTITY=$identity"
+          } >> "$GITHUB_ENV"
+
+      - name: build, sign and notarize
+        run: |
+          set -euo pipefail
+          # A new step does not keep the keychain unlocked.
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+          security default-keychain -s "$KEYCHAIN_PATH"
+          NOTARY_PROFILE=quota-bar NOTARY_KEYCHAIN="$KEYCHAIN_PATH" \
+            DMG_PATH="$PWD/.nsh/out/QuotaBar-$VERSION-macos-arm64.dmg" \
+            scripts/package-macos.sh
+
+      - name: verify the macOS artifact
+        run: |
+          set -euo pipefail
+          dmg=".nsh/out/QuotaBar-$VERSION-macos-arm64.dmg"
+          app=".nsh/out/Quota Bar.app"
+          test -s "$dmg"
+          # Nothing goes out that macOS would warn about.
+          xcrun stapler validate "$dmg"
+          xcrun stapler validate "$app"
+          codesign --verify --deep --strict "$app"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
+          (cd .nsh/out && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
+
+      - name: upload the macOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quota-bar-macos-arm64
+          path: |
+            .nsh/out/QuotaBar-*.dmg
+            .nsh/out/QuotaBar-*.dmg.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: remove the signing certificate
+        if: ${{ always() }}
+        run: |
+          security delete-keychain "$RUNNER_TEMP/signing.keychain-db" || true
+          rm -f "$RUNNER_TEMP/certificate.p12" "$RUNNER_TEMP/authority.cer"
+
+  build-linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version=${TAG#v}
+          if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::$TAG is not a version, as v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          commit=$(git rev-parse "${GITHUB_SHA}^{commit}")
+          if ! git merge-base --is-ancestor "$commit" origin/master; then
+            echo "::error::$TAG is not on master. Push master too: git push origin master $TAG"
+            exit 1
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "::error::$TAG has been released already"
+            exit 1
+          fi
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config libgtk-4-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            libpango1.0-dev libcairo2-dev libgdk-pixbuf-2.0-dev libglib2.0-dev \
+            libxkbcommon-dev libwayland-dev libx11-dev libxi-dev libxcursor-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: test
+        run: |
+          set -euo pipefail
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
+      - name: build and package
+        run: |
+          set -euo pipefail
+          jq --arg version "$VERSION" '.version = $version' nsh.json > nsh.json.new
+          mv nsh.json.new nsh.json
+          scripts/package-linux.sh
+          archive=".nsh/out/quota-bar-$VERSION-linux-x86_64.tar.gz"
+          test -s "$archive"
+          (cd .nsh/out && sha256sum -c "$(basename "$archive").sha256")
+
+      - name: upload the Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quota-bar-linux-x86_64
+          path: |
+            .nsh/out/quota-bar-*.tar.gz
+            .nsh/out/quota-bar-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs:
+      - build-macos
+      - build-linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION=${TAG#v}
+          cd dist
+          files=(
+            "QuotaBar-$VERSION-macos-arm64.dmg"
+            "QuotaBar-$VERSION-macos-arm64.dmg.sha256"
+            "quota-bar-$VERSION-linux-x86_64.tar.gz"
+            "quota-bar-$VERSION-linux-x86_64.tar.gz.sha256"
+          )
+          for file in "${files[@]}"; do
+            if [ ! -s "$file" ]; then
+              echo "::error::missing release artifact: $file"
+              exit 1
+            fi
+          done
+          sha256sum -c ./*.sha256
+          # The backticks are Markdown, for the release notes.
+          # shellcheck disable=SC2016
+          notes=$(printf 'SHA-256:\n- `%s`: `%s`\n- `%s`: `%s`' \
+            "${files[0]}" "$(cut -d' ' -f1 "${files[1]}")" \
+            "${files[2]}" "$(cut -d' ' -f1 "${files[3]}")")
+          args=(gh release create "$TAG" "${files[@]}" --verify-tag
+            --title "Quota Bar v$VERSION"
+            --notes "$notes"
+            --generate-notes)
+          case "$VERSION" in
+          *-*) args+=(--prerelease --latest=false) ;;
+          esac
+          "${args[@]}"
