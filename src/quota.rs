@@ -432,6 +432,18 @@ fn collect_antigravity(now_ms: u64) -> Result<(Vec<Metric>, String), String> {
     let agy = program("agy");
     let quota = run(&agy, &["-p", "/quota", "--output-format", "json"])?;
     let quota: Value = serde_json::from_str(&quota).map_err(|e| format!("agy: {e}"))?;
+    let metrics = antigravity_from_quota(&quota, now_ms)?;
+    let credits = run(&agy, &["-p", "/credits", "--output-format", "json"])
+        .ok()
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|value| antigravity_credits(&value))
+        .unwrap_or_default();
+    Ok((metrics, credits))
+}
+
+/// `agy /quota`'s answer as quota windows. Gemini buckets keep their name;
+/// the third-party model group gets a `3P ` prefix.
+fn antigravity_from_quota(quota: &Value, now_ms: u64) -> Result<Vec<Metric>, String> {
     if quota.get("status").and_then(Value::as_str) != Some("SUCCESS") {
         return Err(format!(
             "agy: status {}",
@@ -487,19 +499,16 @@ fn collect_antigravity(now_ms: u64) -> Result<(Vec<Metric>, String), String> {
     if metrics.is_empty() {
         return Err("agy: no quota buckets".to_owned());
     }
+    Ok(metrics)
+}
 
-    let credits = run(&agy, &["-p", "/credits", "--output-format", "json"])
-        .ok()
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| {
-            value
-                .pointer("/command/data/remaining_credits")
-                .and_then(Value::as_i64)
-        })
+/// `agy /credits`'s balance as the card's note, or nothing.
+fn antigravity_credits(value: &Value) -> String {
+    value
+        .pointer("/command/data/remaining_credits")
+        .and_then(Value::as_i64)
         .map(|credits| format!("AI credits {credits}"))
-        .unwrap_or_default();
-
-    Ok((metrics, credits))
+        .unwrap_or_default()
 }
 
 // ------------------------------------------------------------------ claude
@@ -519,7 +528,14 @@ pub fn claude() -> Source {
 fn collect_claude() -> Result<(Vec<Metric>, String), String> {
     let claude = program("claude");
     let text = run(&claude, &["-p", "/usage", "--output-format", "json"])?;
-    let envelope: Value = serde_json::from_str(&text).map_err(|e| format!("claude: {e}"))?;
+    claude_from_output(&text)
+}
+
+/// `claude -p /usage --output-format json`: a JSON envelope whose `result`
+/// is the CLI's text summary. Only its `Current …: N% used · resets …`
+/// lines are limits.
+fn claude_from_output(text: &str) -> Result<(Vec<Metric>, String), String> {
+    let envelope: Value = serde_json::from_str(text).map_err(|e| format!("claude: {e}"))?;
     let body = envelope.get("result").and_then(Value::as_str).unwrap_or("");
     if envelope
         .get("is_error")
@@ -1417,7 +1433,11 @@ async fn fetch_opencode() -> Result<(Vec<Metric>, String), String> {
         return Err(format!("opencode: HTTP {status}"));
     }
     let value: Value = serde_json::from_str(&body).map_err(|e| format!("opencode: {e}"))?;
+    opencode_from_usage(&value)
+}
 
+/// `GET /zen/go/v1/usage`: each window's `percent` is the share used.
+fn opencode_from_usage(value: &Value) -> Result<(Vec<Metric>, String), String> {
     let mut metrics = Vec::new();
     for (key, label) in [
         ("rolling", "滚动窗口"),
@@ -1457,6 +1477,13 @@ fn opencode_key() -> Result<String, String> {
     let exported = run(&program("opencode"), &["auth", "export"])?;
     let creds: Value =
         serde_json::from_str(&exported).map_err(|e| format!("opencode auth: {e}"))?;
+    opencode_key_from_export(&creds).ok_or_else(|| {
+        "opencode: 没有可用的 key（opencode auth login 或设置 OPENCODE_GO_KEY）".to_owned()
+    })
+}
+
+/// The first OpenCode API key in `opencode auth export`'s list.
+fn opencode_key_from_export(creds: &Value) -> Option<String> {
     let empty = Vec::new();
     for cred in creds.as_array().unwrap_or(&empty) {
         let integration = cred
@@ -1471,10 +1498,10 @@ fn opencode_key() -> Result<String, String> {
             continue;
         }
         if let Some(key) = value.get("key").and_then(Value::as_str) {
-            return Ok(key.to_owned());
+            return Some(key.to_owned());
         }
     }
-    Err("opencode: 没有可用的 key（opencode auth login 或设置 OPENCODE_GO_KEY）".to_owned())
+    None
 }
 
 /// `2026-11-16T00:00:00.000Z` -> `11-16 08:00`
@@ -1588,6 +1615,191 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const NOW_MS: u64 = 1_800_000_000_000;
+
+    fn at(offset_secs: i64) -> String {
+        rfc3339_ms((NOW_MS as i64 + offset_secs * 1000) as u64)
+    }
+
+    #[test]
+    fn rfc3339_handles_fractions_and_offsets() {
+        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339("2026-11-16T15:47:13.515Z"),
+            Some(1_794_844_033)
+        );
+        assert_eq!(
+            parse_rfc3339("2026-11-16T23:47:13+08:00"),
+            parse_rfc3339("2026-11-16T15:47:13Z")
+        );
+        assert_eq!(
+            parse_rfc3339("2026-11-13T03:41:51.334138+00:00"),
+            parse_rfc3339("2026-11-13T03:41:51Z")
+        );
+        assert_eq!(
+            parse_rfc3339("2026-11-16T10:47:13-05:00"),
+            parse_rfc3339("2026-11-16T15:47:13Z")
+        );
+        assert_eq!(parse_rfc3339("not a time"), None);
+        assert_eq!(parse_rfc3339("2026-13-01T00:00:00Z"), None);
+        // What `rfc3339_ms` writes reads back.
+        assert_eq!(parse_rfc3339(&at(0)), Some((NOW_MS / 1000) as i64));
+    }
+
+    #[test]
+    fn reset_times_are_said_in_words() {
+        let in_words = |secs: i64| reset_in(&at(secs), NOW_MS);
+        assert_eq!(
+            in_words(2 * 86_400 + 15 * 3600 + 1800),
+            "2 天 15 小时后重置"
+        );
+        assert_eq!(in_words(3 * 3600 + 59), "3 小时后重置");
+        assert_eq!(in_words(25 * 60), "25 分钟后重置");
+        assert_eq!(in_words(30), "1 分钟后重置");
+        assert_eq!(in_words(0), "即将重置");
+        assert_eq!(in_words(-60), "即将重置");
+        assert_eq!(reset_in("garbage", NOW_MS), "");
+    }
+
+    #[test]
+    fn release_tags_compare_as_numbers() {
+        assert!(is_newer("v1.2.0", "1.0.0"));
+        assert!(is_newer("1.0.10", "1.0.9"));
+        assert!(is_newer("v2", "1.9.9"));
+        assert!(!is_newer("1.0.0", "1.0.0"));
+        assert!(!is_newer("v1.0", "1.0.0"));
+        assert!(!is_newer("0.9.9", "1.0.0"));
+    }
+
+    fn claude_output(result: &str, is_error: bool) -> String {
+        json!({
+            "type": "result",
+            "is_error": is_error,
+            "result": result,
+            "credential_expires_at": "2026-12-09T08:00:00.000Z",
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn claude_usage_reads_the_current_limits_only() {
+        let text = claude_output(
+            "You are currently using your subscription to power your Claude Code usage\n\n\
+             Current session: 26% used · resets Dec 2 at 3:10pm (Asia/Singapore)\n\
+             Current week (all models): 97.5% used · resets Dec 2 at 1pm (Asia/Singapore)\n\n\
+             What's contributing to your usage?\n\
+             Last 24h · 198 requests · 2 sessions\n  \
+             77%  Start fresh when you switch tasks · run /clear\n",
+            false,
+        );
+        let (metrics, note) = claude_from_output(&text).unwrap();
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[0].label, "会话");
+        assert_eq!(metrics[0].remaining, Some(74.0));
+        assert_eq!(metrics[0].detail, "重置 Dec 2 3:10pm");
+        assert_eq!(metrics[1].label, "周 (all models)");
+        assert_eq!(metrics[1].remaining, Some(2.5));
+        assert_eq!(metrics[1].detail, "重置 Dec 2 1pm");
+        assert!(
+            note.starts_with("登录凭据 ") && note.ends_with(" 到期"),
+            "{note}"
+        );
+    }
+
+    #[test]
+    fn claude_errors_and_empty_summaries_are_errors() {
+        let error = claude_from_output(&claude_output("Not logged in", true)).unwrap_err();
+        assert_eq!(error, "claude: Not logged in");
+        assert!(claude_from_output(&claude_output("Nothing here", false)).is_err());
+        assert!(claude_from_output("not json").is_err());
+    }
+
+    #[test]
+    fn claude_usage_over_the_limit_is_zero_not_negative() {
+        let text = claude_output("Current session: 104% used · resets 5pm", false);
+        let (metrics, _) = claude_from_output(&text).unwrap();
+        assert_eq!(metrics[0].remaining, Some(0.0));
+        assert_eq!(metrics[0].detail, "重置 5pm");
+    }
+
+    #[test]
+    fn antigravity_quota_maps_groups_and_buckets() {
+        let quota = json!({
+            "status": "SUCCESS",
+            "command": {"data": {"groups": [
+                {"name": "Gemini Models", "buckets": [
+                    {"window": "weekly", "remaining_fraction": 0.8, "reset_time": at(86_400 + 3600)},
+                    {"window": "5h", "remaining_fraction": 0.5, "reset_time": at(2 * 3600)}
+                ]},
+                {"name": "Claude and GPT", "buckets": [
+                    {"window": "5h", "remaining_fraction": 0.25, "disabled": true}
+                ]}
+            ]}}
+        });
+        let metrics = antigravity_from_quota(&quota, NOW_MS).unwrap();
+        assert_eq!(metrics.len(), 3);
+        assert_eq!(metrics[0].label, "周额度");
+        assert_eq!(metrics[0].remaining, Some(80.0));
+        assert_eq!(metrics[0].detail, "1 天 1 小时后重置");
+        assert_eq!(metrics[1].label, "5 小时");
+        assert_eq!(metrics[1].remaining, Some(50.0));
+        assert_eq!(metrics[2].label, "3P 5 小时");
+        assert_eq!(metrics[2].remaining, None);
+        assert_eq!(metrics[2].detail, "当前不适用");
+    }
+
+    #[test]
+    fn antigravity_failures_are_errors() {
+        let error = antigravity_from_quota(&json!({"status": "ERROR"}), NOW_MS).unwrap_err();
+        assert_eq!(error, "agy: status ERROR");
+        let empty = json!({"status": "SUCCESS", "command": {"data": {"groups": []}}});
+        assert!(antigravity_from_quota(&empty, NOW_MS).is_err());
+    }
+
+    #[test]
+    fn antigravity_credits_are_a_note() {
+        let value = json!({"command": {"data": {"remaining_credits": 1200}}});
+        assert_eq!(antigravity_credits(&value), "AI credits 1200");
+        assert_eq!(antigravity_credits(&json!({})), "");
+    }
+
+    #[test]
+    fn opencode_usage_maps_windows_in_order() {
+        let value = json!({"usage": {
+            "weekly": {"percent": 40, "status": "rate-limited", "resetsAt": at(3600)},
+            "rolling": {"percent": 12, "status": "ok", "resetsAt": at(3600)}
+        }});
+        let (metrics, note) = opencode_from_usage(&value).unwrap();
+        assert_eq!(metrics.len(), 2);
+        assert_eq!(metrics[0].label, "滚动窗口");
+        assert_eq!(metrics[0].remaining, Some(88.0));
+        assert!(
+            metrics[0].detail.starts_with("重置 "),
+            "{}",
+            metrics[0].detail
+        );
+        assert_eq!(metrics[1].label, "本周额度");
+        assert_eq!(metrics[1].remaining, Some(60.0));
+        assert_eq!(metrics[1].detail, "已限流");
+        assert!(note.is_empty());
+        assert!(opencode_from_usage(&json!({"usage": {}})).is_err());
+    }
+
+    #[test]
+    fn opencode_key_is_the_first_opencode_api_key() {
+        let creds = json!([
+            {"integrationID": "anthropic", "value": {"type": "key", "key": "not-this-one"}},
+            {"integrationID": "opencode", "value": {"type": "oauth", "key": "nor-this"}},
+            {"integrationID": "opencode-go", "value": {"type": "key", "key": "oc_sk_test"}}
+        ]);
+        assert_eq!(
+            opencode_key_from_export(&creds).as_deref(),
+            Some("oc_sk_test")
+        );
+        assert_eq!(opencode_key_from_export(&json!([])), None);
+        assert_eq!(opencode_key_from_export(&json!({})), None);
+    }
 
     #[test]
     fn search_dirs_cover_installers_and_keep_path_order() {

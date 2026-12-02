@@ -450,36 +450,60 @@ fn keep_last(previous: Vec<Source>, mut source: Source) -> Source {
 fn macos_tray_title(store: Store) -> String {
     let sources = store.sources.get();
     let forced = std::env::var_os("QUOTA_BAR_FORCE_CRITICAL").is_some();
+    let columns: Vec<TrayColumn> = shown_providers(store)
+        .into_iter()
+        .map(|provider| {
+            let source = sources.iter().find(|source| source.short == provider.short);
+            TrayColumn {
+                short: provider.short,
+                five: source.and_then(|source| window_remaining(source, true)),
+                week: source.and_then(|source| window_remaining(source, false)),
+                low: forced
+                    || source
+                        .and_then(Source::headline)
+                        .is_some_and(|left| left < 15.0),
+            }
+        })
+        .collect();
+    tray_title_lines(&columns).unwrap_or_else(|| tr("额度", "Quota").to_owned())
+}
+
+/// One provider's column in the macOS menu bar title.
+#[cfg(target_os = "macos")]
+struct TrayColumn {
+    short: &'static str,
+    five: Option<f64>,
+    week: Option<f64>,
+    /// Some window is under 15%: a red dot under the provider's name.
+    low: bool,
+}
+
+/// The two lines, `None` when there is no column.
+#[cfg(target_os = "macos")]
+fn tray_title_lines(columns: &[TrayColumn]) -> Option<String> {
     let mut top = Vec::new();
     let mut bottom = Vec::new();
-    for provider in shown_providers(store) {
-        let source = sources.iter().find(|source| source.short == provider.short);
-        let five = source.and_then(|source| window_remaining(source, true));
-        let week = source.and_then(|source| window_remaining(source, false));
-        let mut segment = format!("{}{}", provider.short, tray_value(five));
-        let weekly = tray_value(week);
-        let low = forced
-            || source
-                .and_then(Source::headline)
-                .is_some_and(|left| left < 15.0);
+    for column in columns {
+        let mut segment = format!("{}{}", column.short, tray_value(column.five));
+        let weekly = tray_value(column.week);
         // The dot goes in the second line's empty first cells, under the
         // provider's name. When the weekly number fills the column, both
         // lines get one more cell so the dot does not shift the next one.
-        if low && weekly.chars().count() >= segment.chars().count() {
+        if column.low && weekly.chars().count() >= segment.chars().count() {
             segment.push(' ');
         }
         let width = segment.chars().count();
         let mut weekly = format!("{weekly:>width$}");
-        if low {
+        if column.low {
             weekly.replace_range(0..1, "●");
         }
         top.push(format!("{segment:<width$}"));
         bottom.push(weekly);
     }
     if top.is_empty() {
-        return tr("额度", "Quota").to_owned();
+        return None;
     }
-    format!("{}\n{}", top.join(" "), bottom.join(" "))
+    Some(format!("{}\n{}", top.join(" "), bottom.join(" ")))
 }
 
 #[cfg(target_os = "macos")]
@@ -1918,6 +1942,80 @@ mod tests {
             remaining,
             detail: String::new(),
         }
+    }
+
+    fn source(short: &'static str, metrics: &[(&str, f64)]) -> quota::Source {
+        let mut source = quota::Source::empty(short, short);
+        source.metrics = metrics
+            .iter()
+            .map(|(label, remaining)| quota::Metric {
+                label: (*label).to_owned(),
+                remaining: Some(*remaining),
+                detail: String::new(),
+            })
+            .collect();
+        source
+    }
+
+    #[test]
+    fn window_remaining_finds_each_providers_windows() {
+        let claude = source("cc", &[("会话", 74.0), ("周 (all models)", 3.0)]);
+        assert_eq!(window_remaining(&claude, true), Some(74.0));
+        assert_eq!(window_remaining(&claude, false), Some(3.0));
+
+        let codex = source("cx", &[("5 小时", 60.0), ("本周额度", 90.0)]);
+        assert_eq!(window_remaining(&codex, true), Some(60.0));
+        assert_eq!(window_remaining(&codex, false), Some(90.0));
+
+        // Antigravity: the tightest of the Gemini and third-party windows.
+        let agy = source(
+            "ag",
+            &[
+                ("周额度", 80.0),
+                ("5 小时", 50.0),
+                ("3P 周额度", 70.0),
+                ("3P 5 小时", 20.0),
+            ],
+        );
+        assert_eq!(window_remaining(&agy, true), Some(20.0));
+        assert_eq!(window_remaining(&agy, false), Some(70.0));
+
+        let opencode = source(
+            "oc",
+            &[("滚动窗口", 88.0), ("本周额度", 60.0), ("本月额度", 10.0)],
+        );
+        assert_eq!(window_remaining(&opencode, true), Some(88.0));
+        assert_eq!(window_remaining(&opencode, false), Some(60.0));
+
+        // Grok Build has no 5-hour window; its products are not weeks.
+        let grok = source("gk", &[("本周额度", 83.0), ("Grok Build", 5.0)]);
+        assert_eq!(window_remaining(&grok, true), None);
+        assert_eq!(window_remaining(&grok, false), Some(83.0));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn tray_title_aligns_columns_and_places_the_dot() {
+        let column = |short, five, week, low| TrayColumn {
+            short,
+            five,
+            week,
+            low,
+        };
+        assert_eq!(tray_title_lines(&[]), None);
+        assert_eq!(
+            tray_title_lines(&[
+                column("cc", Some(74.0), Some(3.0), true),
+                column("gk", None, Some(83.0), false),
+            ])
+            .unwrap(),
+            "cc74 gk-\n●  3  83"
+        );
+        // A weekly number as wide as the column gets one more cell for the dot.
+        assert_eq!(
+            tray_title_lines(&[column("cx", None, Some(100.0), true)]).unwrap(),
+            "cx- \n●100"
+        );
     }
 
     #[test]
