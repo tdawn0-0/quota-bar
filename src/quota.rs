@@ -110,7 +110,9 @@ pub const PROVIDERS: &[Provider] = &[
         short: "gb",
         title: "Grok Bot",
         kind: Kind::Async(|| Box::pin(grok_bot())),
-        detect: || cursor_access_token().is_ok(),
+        // Only the file: reading the token runs `sqlite3`, which must not
+        // block the engine thread at startup.
+        detect: || cursor_state_db().is_file(),
     },
     Provider {
         id: "opencode",
@@ -1182,7 +1184,10 @@ const GROK_BOT_USAGE_URL: &str =
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus";
 
 async fn fetch_grok_bot() -> Result<(Vec<Metric>, String), String> {
-    let token = cursor_access_token()?;
+    // `sqlite3` is a subprocess: keep it off the engine thread.
+    let token = blocking(cursor_access_token)
+        .await
+        .map_err(|e| format!("grok bot: {e}"))??;
     let request = HttpRequest::post(GROK_BOT_USAGE_URL, "{}")
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
@@ -1316,7 +1321,10 @@ pub async fn opencode() -> Source {
 }
 
 async fn fetch_opencode() -> Result<(Vec<Metric>, String), String> {
-    let key = opencode_key()?;
+    // `opencode auth export` is a subprocess: keep it off the engine thread.
+    let key = blocking(opencode_key)
+        .await
+        .map_err(|e| format!("opencode: {e}"))??;
     let request = HttpRequest::get("https://opencode.ai/zen/go/v1/usage")
         .header("Authorization", format!("Bearer {key}"))
         .header("Accept", "application/json");
@@ -1430,28 +1438,25 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
-/// The machine's offset from UTC in seconds, read from `date +%z`.
-/// The UTC offset in seconds, re-read every few minutes: daylight saving
-/// and travel must not leave the reset times an hour off.
+/// The machine's current offset from UTC in seconds. Asked of the C library
+/// on every call (no subprocess, no cache), so daylight saving and travel
+/// never leave the reset times an hour off. Safe on any thread.
 fn local_offset_seconds() -> i64 {
-    static OFFSET: std::sync::Mutex<Option<(i64, Instant)>> = std::sync::Mutex::new(None);
-    let mut cached = OFFSET.lock().unwrap_or_else(|error| error.into_inner());
-    if let Some((offset, at)) = *cached
-        && at.elapsed() < Duration::from_secs(300)
-    {
-        return offset;
+    unsafe extern "C" {
+        // POSIX; the `libc` crate does not export it on every target.
+        fn tzset();
     }
-    let offset = run("date", &["+%z"])
-        .ok()
-        .and_then(|text| {
-            let text = text.trim().to_owned();
-            let sign = if text.starts_with('-') { -1 } else { 1 };
-            let (hh, mm) = text.get(1..)?.split_at(2);
-            Some(sign * (hh.parse::<i64>().ok()? * 3600 + mm.parse::<i64>().ok()? * 60))
-        })
-        .unwrap_or(0);
-    *cached = Some((offset, Instant::now()));
-    offset
+    // SAFETY: `time` and `localtime_r` only write to the locals passed in;
+    // `tzset` re-reads the zone so a changed TZ is noticed.
+    unsafe {
+        tzset();
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff as i64
+    }
 }
 
 /// The newest release tag on GitHub, for the update hint.
@@ -1507,6 +1512,16 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_offset_matches_the_system_clock() {
+        let text = run("date", &["+%z"]).unwrap();
+        let text = text.trim();
+        let sign = if text.starts_with('-') { -1 } else { 1 };
+        let (hh, mm) = text[1..].split_at(2);
+        let expected = sign * (hh.parse::<i64>().unwrap() * 3600 + mm.parse::<i64>().unwrap() * 60);
+        assert_eq!(local_offset_seconds(), expected);
+    }
 
     #[test]
     fn codex_direct_usage_maps_windows_and_credits() {
