@@ -112,10 +112,22 @@ providers are not fetched at all.
 
 ## Adding a provider
 
-Add a collector in `src/quota.rs` and one entry to `PROVIDERS` there. The tray
-menu, config file, footer and panel pick it up automatically. A collector
-returns a `Source` with a short label, a title, a list of `Metric`s and an
-optional note or error.
+1. Write a collector in `src/quota.rs`. A CLI one is a plain `fn() -> Source`
+   (it runs on a blocking thread); a network one is an `async fn` and must
+   wrap any subprocess or other blocking work in `blocking(...)`.
+2. Keep the parsing in a pure function, `fn <id>_from_<what>(&Value) ->
+   Collected`, and test it with a captured response.
+3. Return data, never display text: each window is a `Metric` with a
+   `Window` (`FiveHour`, `Weekly`, …, or `Other(name)`), the remaining
+   percent and a `Reset` (`In(unix)` for a countdown, `At(unix)` for a local
+   date, `RateLimited`, …). Card notes are `Note`s. Errors are
+   `Text::new(zh, en)`, or `Text::plain(..)` for words that are the same in
+   both languages (a path, an HTTP status, a program's own message).
+4. Add one entry to `PROVIDERS`. The tray menu, config file, footer, panel,
+   menu bar title and alerts pick it up; the menu bar's two lines use
+   `Window::is_short` and `Window::is_weekly`.
+5. A new `Window` or `Reset` variant needs its words in `src/i18n.rs`
+   (`window_label`, `reset_text`) in both languages.
 
 ## A note on these endpoints
 

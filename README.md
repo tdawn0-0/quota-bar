@@ -79,8 +79,9 @@ NOTARY_PROFILE=quota-bar scripts/package-macos.sh
 ```
 
 The packaged app is a menu bar app (`macos.activationPolicy: accessory`), so it
-has no Dock icon. Add it under System Settings → General → Login Items to start
-it at login.
+has no Dock icon. To start it at login, turn on **开机自启** (Launch at Login)
+in the panel's settings; it writes a LaunchAgent for the app where it is now,
+so turn it off and on again after moving the app.
 
 ### Linux
 
@@ -103,8 +104,8 @@ Windows is not supported.
 
 ## Configuration
 
-Each provider can be shown or hidden from the tray's **显示** submenu. The
-choice is saved to `config.json` in the app's data directory:
+Each provider can be shown or hidden from the panel's settings or the tray's
+**显示** (Show) submenu. The choice is saved to `config.json` in the app's data directory:
 
 ```
 ~/Library/Application Support/bar.jyeu.quota/config.json   # macOS
@@ -165,9 +166,13 @@ and keeps the last numbers it had.
 ## Development
 
 ```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
 cargo test
 cargo build --release
 ```
+
+CI runs the first three on macOS and Ubuntu 24.04.
 
 Debug switches for development and screenshots:
 
@@ -182,6 +187,7 @@ Debug switches for development and screenshots:
 | `QUOTA_BAR_LANG=en` | Force English (`zh` for Chinese) |
 | `QUOTA_BAR_NO_UPDATE=1` | Skip the GitHub release check |
 | `QUOTA_BAR_DEBUG=1` | Print the providers detection left enabled and the tray title |
+| `QUOTA_BAR_FORCE_CRITICAL=1` | Draw every provider's red dot (macOS menu bar layout) |
 
 More in [docs/development.md](docs/development.md).
 
@@ -201,12 +207,24 @@ when the stored one has expired. Cursor's database is opened read-only.
 ## Layout
 
 ```
-src/lib.rs        tray item, popup panel, refresh policy
-src/config.rs     which providers are on, saved to config.json
-src/quota.rs      the providers, one collector each, parsing and formatting
-src/main.rs       cargo run entry (AppKit / GTK 4 backend)
-nsh.json          app metadata, accessory policy, hidden main window
-docs/             screenshots and guides
+src/main.rs          cargo run entry (AppKit / GTK 4 backend)
+src/lib.rs           the app: shared state, startup, single-instance lock
+src/quota.rs         the providers: one collector each, returning plain data
+src/i18n.rs          Chinese and English: every label, reset time and note
+src/dates.rs         RFC 3339 parsing and local reset stamps
+src/refresh.rs       fetching: batches, one fetch per provider at a time
+src/tray.rs          the tray item's title and menu
+src/panel.rs         the popup window: open, close, pin, remember its size
+src/ui.rs            the panel's content: cards, settings page, footer
+src/alerts.rs        low-quota and back-to-full notifications
+src/settings.rs      changes made in the panel or menu, saved to config.json
+src/config.rs        config.json: load, save, notice outside edits
+src/autostart.rs     the login item
+src/update.rs        the newer-release hint
+src/macos_tray.rs    the two-line macOS menu bar title
+src/linux_display.rs Linux pixel alignment across display scales
+nsh.json             app metadata, accessory policy, hidden main window
+docs/                screenshots and guides
 ```
 
 ## License

@@ -17,19 +17,29 @@ let CI check it, or build on Linux.
 
 ## Layout
 
-- `src/quota.rs`: one collector per provider, the `PROVIDERS` table, parsing.
-  Keep parsing in pure functions (`*_from_*(&Value, now_ms)`) with tests.
-- `src/lib.rs`: tray, panel UI, refresh orchestration, alerts, login item.
-- `src/config.rs`: `config.json` load / save / reload.
-- `src/i18n.rs`: `tr(zh, en)` and the label / detail translation tables.
+- `src/quota.rs`: one collector per provider, the `PROVIDERS` table, and the
+  data model (`Source`, `Metric`, `Window`, `Reset`, `Note`). Keep parsing in
+  pure functions (`*_from_*(&Value) -> Collected`) with tests.
+- `src/i18n.rs`: `tr(zh, en)`, the bilingual `Text`, and the rendering of
+  windows, resets and notes into words.
+- `src/lib.rs`: `Store` (the shared signals), `App` startup, single instance.
+- `src/refresh.rs`: batches and per-provider single-flight fetches.
+- `src/tray.rs`, `src/panel.rs`, `src/ui.rs`: tray item, popup window, panel
+  content. `src/alerts.rs`, `src/settings.rs`, `src/autostart.rs`,
+  `src/update.rs`: notifications, config changes, login item, release hint.
+- `src/config.rs`: `config.json` load / save / reload. `src/dates.rs`: dates.
 - `src/macos_tray.rs`, `src/linux_display.rs`: platform-specific fixes.
 - `vendor/nsh-platform-linux`: patched backend; see its `QUOTA-BAR-PATCH.md`.
+- `docs/development.md` explains how a number reaches the screen.
 
 ## Rules that are easy to break
 
 - `spawn` futures run on NSH's engine thread. Never call `run()` (a
   subprocess) or other blocking work from an `async` collector directly:
   wrap it in `blocking(...)`.
-- Metric labels are Chinese strings that `window_remaining` (tray) and
-  `i18n::metric_label` match on. Changing a label means updating both.
+- Collectors return data, not words: no Chinese or English display strings
+  in `Metric`/`Note`. Errors are `Text::new(zh, en)` (or `Text::plain`).
+  Words live in `src/i18n.rs`.
+- Code under `#[cfg(target_os = ...)]` must also build on the other OS: an
+  import used only by macOS code needs the same `#[cfg]`.
 - Never log or display credential values.
