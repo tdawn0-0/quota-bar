@@ -1,10 +1,12 @@
 //! The tray item: its title (two compact lines on macOS, text runs on Linux)
 //! and its menu.
 
+#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use nsh_core::desktop::TrayTitleRun;
 use nsh_core::element::desktop::{MenuItem, quit, set_tray, tray};
+#[cfg(target_os = "macos")]
 use nsh_core::prelude::*;
 
 use crate::i18n::tr;

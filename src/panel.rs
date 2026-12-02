@@ -266,14 +266,15 @@ pub(crate) fn open_panel(store: Store, bounds: Option<Bounds<Points>>, pinned: b
 
 /// When the panel last opened, in Unix milliseconds: activation that
 /// arrives late must not close a panel that just opened.
+#[cfg(target_os = "macos")]
 pub(crate) fn opened_at() -> f64 {
     OPENED_AT.with(Cell::get)
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
+    use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn linux_panel_stays_open_when_focus_moves_to_another_app() {
         for pinned in [false, true] {

@@ -25,7 +25,9 @@ use std::cell::Cell;
 use std::time::Duration;
 
 use crate::autostart::autostart_enabled;
-use crate::panel::{close_panel, show_panel, toggle_panel};
+#[cfg(target_os = "macos")]
+use crate::panel::close_panel;
+use crate::panel::{show_panel, toggle_panel};
 use crate::quota::Source;
 use crate::refresh::refresh;
 #[cfg(target_os = "macos")]
