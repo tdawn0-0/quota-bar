@@ -1,4 +1,7 @@
-//! Quota collectors: each source runs its CLI or API and returns display rows.
+//! Quota collectors: each source runs its CLI or API and returns what it
+//! read as data. Nothing here is display text: `i18n` says it in the
+//! panel's language when it is shown, so a language switch, the passing of
+//! time, or a label change never leaves stale or mixed words behind.
 
 use std::future::Future;
 use std::io::{BufRead, BufReader, Write};
@@ -13,14 +16,117 @@ use nsh_core::prelude::{HttpRequest, blocking, fetch};
 use nsh_core::time::unix_ms;
 use serde_json::{Value, json};
 
-/// One quota window (session, week, month) of a source.
+use crate::dates::{parse_rfc3339, rfc3339_ms};
+use crate::i18n::Text;
+
+/// What span of time (or which product) a quota window covers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Window {
+    /// Claude Code's session, a five-hour window.
+    Session,
+    FiveHour,
+    /// OpenCode Go's rolling window.
+    Rolling,
+    Daily,
+    Weekly,
+    Monthly,
+    /// A window of another length, in minutes (Codex reports any length).
+    Minutes(i64),
+    /// An allowance with no stated period.
+    Unspecified,
+    /// One product's share of a shared allowance (`Grok Build`).
+    Product(String),
+    /// A window name the provider sent that this app does not know.
+    Other(String),
+}
+
+impl Window {
+    /// The short window of the menu bar's top line: five-hour, session or
+    /// rolling.
+    pub fn is_short(&self) -> bool {
+        matches!(self, Self::Session | Self::FiveHour | Self::Rolling)
+    }
+
+    /// The window of the menu bar's bottom line.
+    pub fn is_weekly(&self) -> bool {
+        matches!(self, Self::Weekly)
+    }
+
+    /// A window `minutes` long, by its name when it has one.
+    pub fn of_minutes(minutes: i64) -> Self {
+        match minutes {
+            300 => Self::FiveHour,
+            10_080 => Self::Weekly,
+            minutes => Self::Minutes(minutes.max(1)),
+        }
+    }
+}
+
+/// When a window comes back, or why it will not.
 #[derive(Clone, Debug, Default, PartialEq)]
+pub enum Reset {
+    /// The provider did not say.
+    #[default]
+    Unknown,
+    /// At this Unix time, said as a countdown (`2 天 15 小时后重置`).
+    In(i64),
+    /// At this Unix time, said as a local date (`重置 11-16 08:00`).
+    At(i64),
+    /// The provider's own words for the time (`Dec 2 3:10pm`).
+    Said(String),
+    /// The provider is refusing requests until it resets.
+    RateLimited,
+    /// Nothing is left until it resets.
+    Exhausted,
+    /// The window does not apply to this account.
+    NotApplicable,
+}
+
+/// One quota window of a source.
+#[derive(Clone, Debug, PartialEq)]
 pub struct Metric {
-    pub label: String,
+    pub window: Window,
+    /// The model group it belongs to, shown before the window (`3P`).
+    pub group: Option<String>,
+    /// What it covers, in the provider's words, shown after the window
+    /// (`(all models)`).
+    pub scope: Option<String>,
     /// Remaining percent, 0–100. `None` when the window does not apply.
     pub remaining: Option<f64>,
-    /// Reset time, already said in words.
-    pub detail: String,
+    pub reset: Reset,
+}
+
+impl Metric {
+    pub fn new(window: Window, remaining: Option<f64>, reset: Reset) -> Self {
+        Self {
+            window,
+            group: None,
+            scope: None,
+            remaining,
+            reset,
+        }
+    }
+}
+
+/// One item of a card's final line.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Note {
+    /// Shown as is: a plan's name (`Plus`, `SuperGrok`) or a balance in the
+    /// provider's words (`AI credits 1200`).
+    Plain(String),
+    /// A credit balance (`credits 12`).
+    Credits(String),
+    UnlimitedCredits,
+    /// When the stored login expires, in Unix seconds.
+    LoginExpires(i64),
+}
+
+/// What a collector read: its windows and its notes, or why it could not.
+type Collected = Result<(Vec<Metric>, Vec<Note>), Text>;
+
+/// Remaining percent from a used one.
+fn left(used: f64) -> f64 {
+    (100.0 - used).max(0.0)
 }
 
 /// Everything the panel and the menu bar need about one tool.
@@ -30,8 +136,9 @@ pub struct Source {
     pub short: &'static str,
     pub title: String,
     pub metrics: Vec<Metric>,
-    pub note: String,
-    pub error: String,
+    pub notes: Vec<Note>,
+    /// Why the last fetch failed. The metrics may still be the ones before.
+    pub error: Option<Text>,
 }
 
 impl Source {
@@ -41,6 +148,19 @@ impl Source {
             title: title.to_owned(),
             ..Self::default()
         }
+    }
+
+    /// A source from what its collector read.
+    fn collected(short: &'static str, title: &str, collected: Collected) -> Self {
+        let mut source = Self::empty(short, title);
+        match collected {
+            Ok((metrics, notes)) => {
+                source.metrics = metrics;
+                source.notes = notes;
+            }
+            Err(error) => source.error = Some(error),
+        }
+        source
     }
 
     /// The tightest remaining window, which is what runs out first.
@@ -70,7 +190,7 @@ pub struct Provider {
 /// How a provider gets its numbers.
 pub enum Kind {
     /// Runs a CLI, which blocks its thread until it answers.
-    Blocking(fn(u64) -> Source),
+    Blocking(fn() -> Source),
     /// Fetches over the network.
     Async(fn() -> Pin<Box<dyn Future<Output = Source>>>),
 }
@@ -89,7 +209,7 @@ pub const PROVIDERS: &[Provider] = &[
         id: "claude",
         short: "cc",
         title: "Claude Code",
-        kind: Kind::Blocking(|_now| claude()),
+        kind: Kind::Blocking(claude),
         detect: || program_exists("claude"),
     },
     Provider {
@@ -144,7 +264,7 @@ impl Provider {
 
 // ------------------------------------------------------------------ helpers
 
-fn run(program: &str, args: &[&str]) -> Result<String, String> {
+fn run(program: &str, args: &[&str]) -> Result<String, Text> {
     // A CLI that hung (a network stall, an update prompt, an interactive
     // login) must not leave the app busy forever.
     let mut child = command(program)
@@ -153,7 +273,7 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("{program}: {e}"))?;
+        .map_err(|e| Text::plain(format!("{program}: {e}")))?;
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out = stdout.map(|mut out| {
@@ -180,17 +300,13 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err(format!(
-                    "{program}: {}（{} 秒）",
-                    if i18n_language_is_english() {
-                        "timed out"
-                    } else {
-                        "超时未响应"
-                    },
-                    CLI_TIMEOUT.as_secs()
+                let secs = CLI_TIMEOUT.as_secs();
+                return Err(Text::new(
+                    format!("{program}: 超时未响应（{secs} 秒）"),
+                    format!("{program}: timed out ({secs} s)"),
                 ));
             }
-            Err(error) => return Err(format!("{program}: {error}")),
+            Err(error) => return Err(Text::plain(format!("{program}: {error}"))),
         }
     };
     let stdout = out
@@ -202,7 +318,7 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
     if !status.success() {
         let detail = String::from_utf8_lossy(&stderr);
         let line = detail.lines().last().unwrap_or("").trim().to_owned();
-        return Err(format!(
+        return Err(Text::plain(format!(
             "{program}: exited {}{}",
             status.code().map(|c| c.to_string()).unwrap_or_default(),
             if line.is_empty() {
@@ -210,14 +326,9 @@ fn run(program: &str, args: &[&str]) -> Result<String, String> {
             } else {
                 format!(" ({line})")
             }
-        ));
+        )));
     }
     Ok(String::from_utf8_lossy(&stdout).into_owned())
-}
-
-/// Whether the panel speaks English, for errors made off the UI thread.
-fn i18n_language_is_english() -> bool {
-    crate::i18n::is_english()
 }
 
 fn home(relative: &str) -> String {
@@ -338,120 +449,59 @@ fn program_exists(name: &str) -> bool {
     find_program(name).is_some()
 }
 
-/// Seconds until `timestamp` (RFC 3339), said as `2 天 15 小时后重置`.
-fn reset_in(timestamp: &str, now_ms: u64) -> String {
-    let Some(at) = parse_rfc3339(timestamp) else {
-        return String::new();
-    };
-    let now = (now_ms / 1000) as i64;
-    let seconds = at - now;
-    if seconds <= 0 {
-        return "即将重置".to_owned();
-    }
-    let minutes = seconds / 60;
-    let days = minutes / 1440;
-    let hours = (minutes % 1440) / 60;
-    if days > 0 {
-        format!("{days} 天 {hours} 小时后重置")
-    } else if hours > 0 {
-        format!("{hours} 小时后重置")
-    } else {
-        format!("{} 分钟后重置", minutes.max(1))
-    }
+/// An RFC 3339 reset time as a countdown; unknown when it does not parse.
+fn reset_in(timestamp: &str) -> Reset {
+    parse_rfc3339(timestamp).map_or(Reset::Unknown, Reset::In)
 }
 
-fn parse_rfc3339(text: &str) -> Option<i64> {
-    let bytes = text.trim().as_bytes();
-    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' {
-        return None;
-    }
-    let num = |from: usize, len: usize| -> Option<i64> { text.get(from..from + len)?.parse().ok() };
-    let (year, month, day) = (num(0, 4)?, num(5, 2)? as u32, num(8, 2)? as u32);
-    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let mut rest = 19;
-    if text.get(rest..rest + 1) == Some(".") {
-        rest += 1;
-        while text
-            .as_bytes()
-            .get(rest)
-            .is_some_and(|b| b.is_ascii_digit())
-        {
-            rest += 1;
-        }
-    }
-    let offset = match text.get(rest..)? {
-        "Z" | "z" => 0,
-        rest => {
-            let body = rest.trim_start_matches(['T', ' ']);
-            let sign = if body.starts_with('+') { 1 } else { -1 };
-            let (hh, mm) = body.get(1..)?.split_once(':')?;
-            sign * (hh.parse::<i64>().ok()? * 3600 + mm.parse::<i64>().ok()? * 60)
-        }
-    };
-    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second - offset)
+/// An RFC 3339 reset time as a local date; unknown when it does not parse.
+fn reset_at(timestamp: &str) -> Reset {
+    parse_rfc3339(timestamp).map_or(Reset::Unknown, Reset::At)
 }
 
-fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
-    let y = if m <= 2 { y - 1 } else { y };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    era * 146_097 + doe as i64 - 719_468
-}
-
-fn window_label(window: &str) -> String {
+/// Antigravity's window names.
+fn antigravity_window(window: &str) -> Window {
     match window {
-        "weekly" => "周额度".to_owned(),
-        "5h" => "5 小时".to_owned(),
-        "rolling" => "滚动窗口".to_owned(),
-        "monthly" => "本月".to_owned(),
-        other => other.to_owned(),
+        "weekly" => Window::Weekly,
+        "5h" => Window::FiveHour,
+        "rolling" => Window::Rolling,
+        "monthly" => Window::Monthly,
+        other => Window::Other(other.to_owned()),
     }
 }
 
 // ------------------------------------------------------------- antigravity
 
-pub fn antigravity(now_ms: u64) -> Source {
-    let mut source = Source::empty("ag", "Antigravity");
-    match collect_antigravity(now_ms) {
-        Ok((metrics, credits)) => {
-            source.metrics = metrics;
-            source.note = credits;
-        }
-        Err(error) => source.error = error,
-    }
-    source
+pub fn antigravity() -> Source {
+    Source::collected("ag", "Antigravity", collect_antigravity())
 }
 
-fn collect_antigravity(now_ms: u64) -> Result<(Vec<Metric>, String), String> {
+fn collect_antigravity() -> Collected {
     let agy = program("agy");
     let quota = run(&agy, &["-p", "/quota", "--output-format", "json"])?;
-    let quota: Value = serde_json::from_str(&quota).map_err(|e| format!("agy: {e}"))?;
-    let metrics = antigravity_from_quota(&quota, now_ms)?;
-    let credits = run(&agy, &["-p", "/credits", "--output-format", "json"])
+    let quota: Value =
+        serde_json::from_str(&quota).map_err(|e| Text::plain(format!("agy: {e}")))?;
+    let metrics = antigravity_from_quota(&quota)?;
+    let notes = run(&agy, &["-p", "/credits", "--output-format", "json"])
         .ok()
         .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .map(|value| antigravity_credits(&value))
-        .unwrap_or_default();
-    Ok((metrics, credits))
+        .and_then(|value| antigravity_credits(&value))
+        .into_iter()
+        .collect();
+    Ok((metrics, notes))
 }
 
-/// `agy /quota`'s answer as quota windows. Gemini buckets keep their name;
-/// the third-party model group gets a `3P ` prefix.
-fn antigravity_from_quota(quota: &Value, now_ms: u64) -> Result<Vec<Metric>, String> {
+/// `agy /quota`'s answer as quota windows. Gemini buckets stand alone; the
+/// third-party model group is marked `3P`.
+fn antigravity_from_quota(quota: &Value) -> Result<Vec<Metric>, Text> {
     if quota.get("status").and_then(Value::as_str) != Some("SUCCESS") {
-        return Err(format!(
+        return Err(Text::plain(format!(
             "agy: status {}",
             quota
                 .get("status")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
-        ));
+        )));
     }
 
     let mut metrics = Vec::new();
@@ -462,11 +512,7 @@ fn antigravity_from_quota(quota: &Value, now_ms: u64) -> Result<Vec<Metric>, Str
         .unwrap_or(&empty);
     for group in groups {
         let name = group.get("name").and_then(Value::as_str).unwrap_or("");
-        let short = if name.to_ascii_lowercase().contains("gemini") {
-            ""
-        } else {
-            "3P "
-        };
+        let third_party = !name.to_ascii_lowercase().contains("gemini");
         for bucket in group
             .get("buckets")
             .and_then(Value::as_array)
@@ -485,47 +531,36 @@ fn antigravity_from_quota(quota: &Value, now_ms: u64) -> Result<Vec<Metric>, Str
                 .get("reset_time")
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            metrics.push(Metric {
-                label: format!("{short}{}", window_label(window)),
-                remaining: if disabled { None } else { remaining },
-                detail: if disabled {
-                    "当前不适用".to_owned()
-                } else {
-                    reset_in(reset, now_ms)
-                },
-            });
+            let mut metric = if disabled {
+                Metric::new(antigravity_window(window), None, Reset::NotApplicable)
+            } else {
+                Metric::new(antigravity_window(window), remaining, reset_in(reset))
+            };
+            metric.group = third_party.then(|| "3P".to_owned());
+            metrics.push(metric);
         }
     }
     if metrics.is_empty() {
-        return Err("agy: no quota buckets".to_owned());
+        return Err(Text::new("agy: 没有额度数据", "agy: no quota buckets"));
     }
     Ok(metrics)
 }
 
-/// `agy /credits`'s balance as the card's note, or nothing.
-fn antigravity_credits(value: &Value) -> String {
+/// `agy /credits`'s balance as a note.
+fn antigravity_credits(value: &Value) -> Option<Note> {
     value
         .pointer("/command/data/remaining_credits")
         .and_then(Value::as_i64)
-        .map(|credits| format!("AI credits {credits}"))
-        .unwrap_or_default()
+        .map(|credits| Note::Plain(format!("AI credits {credits}")))
 }
 
 // ------------------------------------------------------------------ claude
 
 pub fn claude() -> Source {
-    let mut source = Source::empty("cc", "Claude Code");
-    match collect_claude() {
-        Ok((metrics, note)) => {
-            source.metrics = metrics;
-            source.note = note;
-        }
-        Err(error) => source.error = error,
-    }
-    source
+    Source::collected("cc", "Claude Code", collect_claude())
 }
 
-fn collect_claude() -> Result<(Vec<Metric>, String), String> {
+fn collect_claude() -> Collected {
     let claude = program("claude");
     let text = run(&claude, &["-p", "/usage", "--output-format", "json"])?;
     claude_from_output(&text)
@@ -534,15 +569,16 @@ fn collect_claude() -> Result<(Vec<Metric>, String), String> {
 /// `claude -p /usage --output-format json`: a JSON envelope whose `result`
 /// is the CLI's text summary. Only its `Current …: N% used · resets …`
 /// lines are limits.
-fn claude_from_output(text: &str) -> Result<(Vec<Metric>, String), String> {
-    let envelope: Value = serde_json::from_str(text).map_err(|e| format!("claude: {e}"))?;
+fn claude_from_output(text: &str) -> Collected {
+    let envelope: Value =
+        serde_json::from_str(text).map_err(|e| Text::plain(format!("claude: {e}")))?;
     let body = envelope.get("result").and_then(Value::as_str).unwrap_or("");
     if envelope
         .get("is_error")
         .and_then(Value::as_bool)
         .unwrap_or(false)
     {
-        return Err(format!("claude: {}", body.trim()));
+        return Err(Text::plain(format!("claude: {}", body.trim())));
     }
 
     let mut metrics = Vec::new();
@@ -562,35 +598,48 @@ fn claude_from_output(text: &str) -> Result<(Vec<Metric>, String), String> {
                 .unwrap_or(0);
             head[start..].parse::<f64>().ok()
         });
-        let label = label.replace("week", "周").replace("session", "会话");
+        // `session`, `week (all models)`, `week (Sonnet only)`.
+        let (name, scope) = label
+            .split_once(' ')
+            .map(|(name, scope)| (name, Some(scope.trim().to_owned())))
+            .unwrap_or((label, None));
+        let window = match name {
+            "session" => Window::Session,
+            "week" => Window::Weekly,
+            "month" => Window::Monthly,
+            _ => Window::Other(label.to_owned()),
+        };
         let reset = detail
             .split_once("resets ")
             .map(|(_, tail)| {
                 let tail = tail.trim();
                 let tail = tail.split_once(" (").map(|(head, _)| head).unwrap_or(tail);
-                tail.replace(" at ", " ")
+                Reset::Said(tail.replace(" at ", " "))
             })
             .unwrap_or_default();
-        metrics.push(Metric {
-            label,
-            remaining: used.map(|used| (100.0 - used).max(0.0)),
-            detail: if reset.is_empty() {
-                String::new()
-            } else {
-                format!("重置 {reset}")
-            },
-        });
+        let mut metric = Metric::new(window, used.map(left), reset);
+        if matches!(metric.window, Window::Other(_)) {
+            metric.scope = None;
+        } else {
+            metric.scope = scope;
+        }
+        metrics.push(metric);
     }
     if metrics.is_empty() {
-        return Err("claude: no limits in output".to_owned());
+        return Err(Text::new(
+            "claude: 输出里没有额度",
+            "claude: no limits in output",
+        ));
     }
 
-    let note = envelope
+    let notes = envelope
         .get("credential_expires_at")
         .and_then(Value::as_str)
-        .map(|at| format!("登录凭据 {} 到期", local_stamp(at)))
-        .unwrap_or_default();
-    Ok((metrics, note))
+        .and_then(parse_rfc3339)
+        .map(Note::LoginExpires)
+        .into_iter()
+        .collect();
+    Ok((metrics, notes))
 }
 
 // -------------------------------------------------------------------- codex
@@ -599,41 +648,40 @@ fn claude_from_output(text: &str) -> Result<(Vec<Metric>, String), String> {
 /// the stored login still works, otherwise the CLI's app server, which can
 /// refresh that login without starting a model turn.
 pub async fn codex() -> Source {
-    let mut source = Source::empty("cx", "Codex");
-    let outcome = match fetch_codex().await {
+    let collected = match fetch_codex().await {
         Ok(outcome) => Ok(outcome),
-        Err(failure) if failure.use_cli => match blocking(collect_codex_cli).await {
-            Ok(Ok(outcome)) => Ok(outcome),
-            Ok(Err(error)) => Err(format!("{}；CLI: {error}", failure.message)),
-            Err(error) => Err(format!("{}；CLI: {error}", failure.message)),
-        },
+        Err(failure) if failure.use_cli => {
+            let cli = match blocking(collect_codex_cli).await {
+                Ok(outcome) => outcome,
+                Err(error) => Err(Text::plain(format!("codex: {error}"))),
+            };
+            cli.map_err(|error| {
+                Text::new(
+                    format!("{}；CLI: {}", failure.message.zh(), error.zh()),
+                    format!("{}; CLI: {}", failure.message.en(), error.en()),
+                )
+            })
+        }
         Err(failure) => Err(failure.message),
     };
-    match outcome {
-        Ok((metrics, note)) => {
-            source.metrics = metrics;
-            source.note = note;
-        }
-        Err(error) => source.error = error,
-    }
-    source
+    Source::collected("cx", "Codex", collected)
 }
 
 struct CodexFailure {
-    message: String,
+    message: Text,
     /// The CLI refreshes a stale login itself, so it is worth a try.
     use_cli: bool,
 }
 
 impl CodexFailure {
-    fn cli(message: impl Into<String>) -> Self {
+    fn cli(message: impl Into<Text>) -> Self {
         Self {
             message: message.into(),
             use_cli: true,
         }
     }
 
-    fn other(message: impl Into<String>) -> Self {
+    fn other(message: impl Into<Text>) -> Self {
         Self {
             message: message.into(),
             use_cli: false,
@@ -646,7 +694,14 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(25);
 
 const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
-async fn fetch_codex() -> Result<(Vec<Metric>, String), CodexFailure> {
+fn codex_signed_out() -> Text {
+    Text::new(
+        "codex: 未登录（执行 codex login）",
+        "codex: not signed in (run codex login)",
+    )
+}
+
+async fn fetch_codex() -> Result<(Vec<Metric>, Vec<Note>), CodexFailure> {
     let (token, account) = codex_credentials()?;
     let mut request = HttpRequest::get(CODEX_USAGE_URL)
         .header("Authorization", format!("Bearer {token}"))
@@ -662,9 +717,10 @@ async fn fetch_codex() -> Result<(Vec<Metric>, String), CodexFailure> {
     let status = response.status();
     let body = response.text();
     if status == 401 || status == 403 {
-        return Err(CodexFailure::cli(
+        return Err(CodexFailure::cli(Text::new(
             "codex: 登录已过期（重新执行 codex login）",
-        ));
+            "codex: login expired (run codex login again)",
+        )));
     }
     if !(200..300).contains(&status) {
         return Err(CodexFailure::other(format!("codex: HTTP {status}")));
@@ -686,17 +742,18 @@ fn codex_credentials() -> Result<(String, Option<String>), CodexFailure> {
             .and_then(Value::as_str)
             .is_some_and(|key| !key.trim().is_empty())
         {
-            return Err(CodexFailure::other(
+            return Err(CodexFailure::other(Text::new(
                 "codex: API key 登录没有 ChatGPT 额度可查",
-            ));
+                "codex: an API key login has no ChatGPT quota",
+            )));
         }
-        return Err(CodexFailure::cli("codex: 未登录（执行 codex login）"));
+        return Err(CodexFailure::cli(codex_signed_out()));
     };
     let token = tokens
         .get("access_token")
         .and_then(Value::as_str)
         .filter(|token| !token.trim().is_empty())
-        .ok_or_else(|| CodexFailure::cli("codex: 未登录（执行 codex login）"))?;
+        .ok_or_else(|| CodexFailure::cli(codex_signed_out()))?;
     let account = tokens
         .get("account_id")
         .and_then(Value::as_str)
@@ -711,114 +768,114 @@ fn codex_home() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(home(".codex")))
 }
 
-fn codex_from_direct(data: &Value) -> Result<(Vec<Metric>, String), String> {
+fn codex_no_quota() -> Text {
+    Text::new(
+        "codex: 响应里没有额度窗口",
+        "codex: no quota windows in the response",
+    )
+}
+
+fn codex_from_direct(data: &Value) -> Collected {
     let limit = data
         .get("rate_limit")
         .filter(|value| value.is_object())
-        .ok_or_else(|| "codex: 响应里没有额度".to_owned())?;
+        .ok_or_else(codex_no_quota)?;
     let limited = limit
         .get("limit_reached")
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let mut metrics = Vec::new();
     for (key, fallback) in [
-        ("primary_window", "5 小时"),
-        ("secondary_window", "本周额度"),
+        ("primary_window", Window::FiveHour),
+        ("secondary_window", Window::Weekly),
     ] {
         let Some(window) = limit.get(key).filter(|value| value.is_object()) else {
             continue;
         };
         metrics.push(codex_metric(
             window.get("used_percent").and_then(Value::as_f64),
-            window.get("limit_window_seconds").and_then(Value::as_i64),
+            window
+                .get("limit_window_seconds")
+                .and_then(Value::as_i64)
+                .map(|seconds| seconds / 60),
             window.get("reset_at").and_then(Value::as_i64),
             limited,
             fallback,
         ));
     }
     if metrics.is_empty() {
-        return Err("codex: 响应里没有额度窗口".to_owned());
+        return Err(codex_no_quota());
     }
-    let mut note = Vec::new();
-    if let Some(plan) = data.get("plan_type").and_then(Value::as_str) {
-        note.push(codex_plan(plan));
-    }
-    if let Some(credits) = codex_credits(data.get("credits")) {
-        note.push(credits);
-    }
-    Ok((metrics, note.join(" · ")))
+    Ok((
+        metrics,
+        codex_notes(
+            data.get("plan_type").and_then(Value::as_str),
+            data.get("credits"),
+        ),
+    ))
 }
 
-fn codex_from_cli(result: &Value) -> Result<(Vec<Metric>, String), String> {
+fn codex_from_cli(result: &Value) -> Collected {
     let snapshot = result
         .pointer("/rateLimitsByLimitId/codex")
         .or_else(|| result.get("rateLimits"))
         .filter(|value| value.is_object())
-        .ok_or_else(|| "codex: app-server 没有返回额度".to_owned())?;
+        .ok_or_else(codex_no_quota)?;
     let limited = snapshot
         .get("rateLimitReachedType")
         .is_some_and(|value| !value.is_null());
     let mut metrics = Vec::new();
-    for (key, fallback) in [("primary", "5 小时"), ("secondary", "本周额度")] {
+    for (key, fallback) in [("primary", Window::FiveHour), ("secondary", Window::Weekly)] {
         let Some(window) = snapshot.get(key).filter(|value| value.is_object()) else {
             continue;
         };
-        let seconds = window
-            .get("windowDurationMins")
-            .and_then(Value::as_i64)
-            .map(|minutes| minutes.saturating_mul(60));
         metrics.push(codex_metric(
             window.get("usedPercent").and_then(Value::as_f64),
-            seconds,
+            window.get("windowDurationMins").and_then(Value::as_i64),
             window.get("resetsAt").and_then(Value::as_i64),
             limited,
             fallback,
         ));
     }
     if metrics.is_empty() {
-        return Err("codex: app-server 没有返回额度窗口".to_owned());
+        return Err(codex_no_quota());
     }
-    let mut note = Vec::new();
-    if let Some(plan) = snapshot.get("planType").and_then(Value::as_str) {
-        note.push(codex_plan(plan));
-    }
-    if let Some(credits) = codex_credits(snapshot.get("credits")) {
-        note.push(credits);
-    }
-    Ok((metrics, note.join(" · ")))
+    Ok((
+        metrics,
+        codex_notes(
+            snapshot.get("planType").and_then(Value::as_str),
+            snapshot.get("credits"),
+        ),
+    ))
 }
 
 fn codex_metric(
     used: Option<f64>,
-    window_seconds: Option<i64>,
+    window_minutes: Option<i64>,
     reset_at: Option<i64>,
     limited: bool,
-    fallback: &str,
+    fallback: Window,
 ) -> Metric {
-    Metric {
-        label: window_seconds
-            .map(codex_window_label)
-            .unwrap_or_else(|| fallback.to_owned()),
-        remaining: used.map(|used| (100.0 - used).max(0.0)),
-        detail: if limited {
-            "已限流".to_owned()
+    Metric::new(
+        window_minutes.map_or(fallback, Window::of_minutes),
+        used.map(left),
+        if limited {
+            Reset::RateLimited
         } else {
-            reset_at
-                .map(|at| format!("重置 {}", local_stamp_secs(at)))
-                .unwrap_or_default()
+            reset_at.map_or(Reset::Unknown, Reset::At)
         },
-    }
+    )
 }
 
-fn codex_window_label(seconds: i64) -> String {
-    let minutes = (seconds / 60).max(1);
-    match minutes {
-        300 => "5 小时".to_owned(),
-        10080 => "本周额度".to_owned(),
-        minutes if minutes % 1440 == 0 => format!("{} 天", minutes / 1440),
-        minutes if minutes % 60 == 0 => format!("{} 小时", minutes / 60),
-        minutes => format!("{minutes} 分钟"),
+fn codex_notes(plan: Option<&str>, credits: Option<&Value>) -> Vec<Note> {
+    let mut notes = Vec::new();
+    if let Some(plan) = plan {
+        notes.push(Note::Plain(codex_plan(plan)));
     }
+    if let Some(credits) = codex_credits(credits) {
+        notes.push(credits);
+    }
+    notes
 }
 
 fn codex_plan(plan: &str) -> String {
@@ -835,20 +892,20 @@ fn codex_plan(plan: &str) -> String {
     }
 }
 
-fn codex_credits(credits: Option<&Value>) -> Option<String> {
+fn codex_credits(credits: Option<&Value>) -> Option<Note> {
     let credits = credits?;
     if credits.get("unlimited").and_then(Value::as_bool) == Some(true) {
-        return Some("credits 无限".to_owned());
+        return Some(Note::UnlimitedCredits);
     }
     credits
         .get("balance")
         .and_then(Value::as_str)
-        .map(|balance| format!("credits {balance}"))
+        .map(|balance| Note::Credits(balance.to_owned()))
 }
 
 /// Asks a fresh app server for the same snapshot over JSON-RPC. It never
 /// starts a turn; it only initializes, reads the rate limits, and exits.
-fn collect_codex_cli() -> Result<(Vec<Metric>, String), String> {
+fn collect_codex_cli() -> Collected {
     let mut child = command(&codex_program())
         .args(["app-server", "--listen", "stdio://"])
         .stdin(Stdio::piped())
@@ -891,15 +948,12 @@ fn collect_codex_cli() -> Result<(Vec<Metric>, String), String> {
     done.store(true, Ordering::Relaxed);
     let _ = watchdog.join();
     if result.is_err() && timed_out.load(Ordering::Relaxed) {
-        return Err("codex: 查询超时".to_owned());
+        return Err(Text::new("codex: 查询超时", "codex: query timed out"));
     }
     result
 }
 
-fn codex_app_server_read(
-    stdin: &mut ChildStdin,
-    reader: &mut BufReader<ChildStdout>,
-) -> Result<(Vec<Metric>, String), String> {
+fn codex_app_server_read(stdin: &mut ChildStdin, reader: &mut BufReader<ChildStdout>) -> Collected {
     codex_send(
         stdin,
         &json!({
@@ -929,7 +983,7 @@ fn codex_send(stdin: &mut ChildStdin, value: &Value) -> Result<(), String> {
     stdin.flush().map_err(|e| format!("codex: app-server: {e}"))
 }
 
-fn codex_response(reader: &mut BufReader<ChildStdout>, id: u64) -> Result<Value, String> {
+fn codex_response(reader: &mut BufReader<ChildStdout>, id: u64) -> Result<Value, Text> {
     let mut line = String::new();
     loop {
         line.clear();
@@ -937,7 +991,10 @@ fn codex_response(reader: &mut BufReader<ChildStdout>, id: u64) -> Result<Value,
             .read_line(&mut line)
             .map_err(|e| format!("codex: app-server: {e}"))?;
         if read == 0 {
-            return Err("codex: app-server 提前退出".to_owned());
+            return Err(Text::new(
+                "codex: app-server 提前退出",
+                "codex: app-server exited early",
+            ));
         }
         let Ok(value) = serde_json::from_str::<Value>(&line) else {
             continue;
@@ -950,7 +1007,7 @@ fn codex_response(reader: &mut BufReader<ChildStdout>, id: u64) -> Result<Value,
                 .get("message")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown error");
-            return Err(format!("codex: {message}"));
+            return Err(Text::plain(format!("codex: {message}")));
         }
         return Ok(value.get("result").cloned().unwrap_or(Value::Null));
     }
@@ -972,15 +1029,21 @@ fn codex_program() -> String {
 /// in `~/.grok/auth.json` calls the endpoint directly; an expired access
 /// token is refreshed with the stored refresh token and written back.
 pub async fn grok() -> Source {
-    let mut source = Source::empty("gk", "Grok Build");
-    match fetch_grok().await {
-        Ok((metrics, note)) => {
-            source.metrics = metrics;
-            source.note = note;
-        }
-        Err(error) => source.error = error,
-    }
-    source
+    Source::collected("gk", "Grok Build", fetch_grok().await)
+}
+
+fn grok_signed_out() -> Text {
+    Text::new(
+        "grok: 未登录（grok login）",
+        "grok: not signed in (grok login)",
+    )
+}
+
+fn grok_expired() -> Text {
+    Text::new(
+        "grok: 登录已过期（grok login）",
+        "grok: login expired (grok login)",
+    )
 }
 
 const GROK_BILLING_URL: &str = "https://cli-chat-proxy.grok.com/v1/billing?format=credits";
@@ -995,7 +1058,7 @@ struct GrokAuth {
     refresh_token: Option<String>,
 }
 
-async fn fetch_grok() -> Result<(Vec<Metric>, String), String> {
+async fn fetch_grok() -> Collected {
     let mut auth = read_grok_auth()?;
     let (mut status, mut body) = grok_billing(&auth.key).await?;
     if status == 401 || status == 403 {
@@ -1003,13 +1066,13 @@ async fn fetch_grok() -> Result<(Vec<Metric>, String), String> {
         (status, body) = grok_billing(&auth.key).await?;
     }
     if status == 401 || status == 403 {
-        return Err("grok: 登录已过期（grok login）".to_owned());
+        return Err(grok_expired());
     }
     if !(200..300).contains(&status) {
-        return Err(format!("grok: HTTP {status}"));
+        return Err(Text::plain(format!("grok: HTTP {status}")));
     }
     let value: Value = serde_json::from_str(&body).map_err(|e| format!("grok: {e}"))?;
-    grok_from_billing(&value, unix_ms() as u64)
+    grok_from_billing(&value)
 }
 
 fn grok_home() -> std::path::PathBuf {
@@ -1019,15 +1082,22 @@ fn grok_home() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(home(".grok")))
 }
 
-fn read_grok_auth() -> Result<GrokAuth, String> {
+fn read_grok_auth() -> Result<GrokAuth, Text> {
     let path = grok_home().join("auth.json");
-    let text = std::fs::read_to_string(&path)
-        .map_err(|e| format!("grok: {}: {e}（grok login）", path.display()))?;
+    let text = std::fs::read_to_string(&path).map_err(|e| {
+        Text::new(
+            format!("grok: {}: {e}（grok login）", path.display()),
+            format!("grok: {}: {e} (grok login)", path.display()),
+        )
+    })?;
     let value: Value =
         serde_json::from_str(&text).map_err(|e| format!("grok: {}: {e}", path.display()))?;
-    let entries = value
-        .as_object()
-        .ok_or_else(|| format!("grok: {} 格式不对", path.display()))?;
+    let entries = value.as_object().ok_or_else(|| {
+        Text::new(
+            format!("grok: {} 格式不对", path.display()),
+            format!("grok: {} is not in the expected format", path.display()),
+        )
+    })?;
 
     let mut chosen: Option<(&String, &Value)> = None;
     for (route, entry) in entries {
@@ -1058,12 +1128,12 @@ fn read_grok_auth() -> Result<GrokAuth, String> {
     }
 
     let Some((entry, value)) = chosen else {
-        return Err("grok: 未登录（grok login）".to_owned());
+        return Err(grok_signed_out());
     };
     let key = value
         .get("key")
         .and_then(Value::as_str)
-        .ok_or_else(|| "grok: 未登录（grok login）".to_owned())?
+        .ok_or_else(grok_signed_out)?
         .to_owned();
     Ok(GrokAuth {
         path,
@@ -1094,12 +1164,12 @@ async fn grok_billing(token: &str) -> Result<(u16, String), String> {
     Ok((response.status(), response.text()))
 }
 
-async fn refresh_grok(auth: &mut GrokAuth) -> Result<(), String> {
+async fn refresh_grok(auth: &mut GrokAuth) -> Result<(), Text> {
     let Some(refresh) = auth.refresh_token.clone() else {
-        return Err("grok: 登录已过期（grok login）".to_owned());
+        return Err(grok_expired());
     };
     if auth.issuer != "https://auth.x.ai" || auth.client_id.is_empty() {
-        return Err("grok: 登录已过期（grok login）".to_owned());
+        return Err(grok_expired());
     }
     let body = format!(
         "grant_type=refresh_token&refresh_token={}&client_id={}",
@@ -1109,19 +1179,35 @@ async fn refresh_grok(auth: &mut GrokAuth) -> Result<(), String> {
     let request = HttpRequest::post(GROK_TOKEN_URL, body)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .header("Accept", "application/json");
-    let response = fetch(request)
-        .await
-        .map_err(|e| format!("grok: 刷新登录: {e}"))?;
+    let response = fetch(request).await.map_err(|e| {
+        Text::new(
+            format!("grok: 刷新登录: {e}"),
+            format!("grok: refreshing the login: {e}"),
+        )
+    })?;
     let status = response.status();
     let text = response.text();
     if !(200..300).contains(&status) {
-        return Err(format!("grok: 刷新登录失败（HTTP {status}）"));
+        return Err(Text::new(
+            format!("grok: 刷新登录失败（HTTP {status}）"),
+            format!("grok: refreshing the login failed (HTTP {status})"),
+        ));
     }
-    let value: Value = serde_json::from_str(&text).map_err(|e| format!("grok: 刷新登录: {e}"))?;
+    let value: Value = serde_json::from_str(&text).map_err(|e| {
+        Text::new(
+            format!("grok: 刷新登录: {e}"),
+            format!("grok: refreshing the login: {e}"),
+        )
+    })?;
     let access = value
         .get("access_token")
         .and_then(Value::as_str)
-        .ok_or_else(|| "grok: 刷新登录没有返回 token".to_owned())?;
+        .ok_or_else(|| {
+            Text::new(
+                "grok: 刷新登录没有返回 token",
+                "grok: the login refresh returned no token",
+            )
+        })?;
     let refresh = value.get("refresh_token").and_then(Value::as_str);
     let expires_in = value.get("expires_in").and_then(Value::as_i64);
     save_grok_auth(&auth.path, &auth.entry, access, refresh, expires_in)?;
@@ -1140,14 +1226,19 @@ fn save_grok_auth(
     access: &str,
     refresh: Option<&str>,
     expires_in: Option<i64>,
-) -> Result<(), String> {
+) -> Result<(), Text> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut value: Value =
         serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     let entry = value
         .get_mut(entry)
         .and_then(Value::as_object_mut)
-        .ok_or_else(|| "auth.json 里找不到登录条目".to_owned())?;
+        .ok_or_else(|| {
+            Text::new(
+                "auth.json 里找不到登录条目",
+                "auth.json has no such login entry",
+            )
+        })?;
     entry.insert("key".to_owned(), json!(access));
     if let Some(refresh) = refresh {
         entry.insert("refresh_token".to_owned(), json!(refresh));
@@ -1157,7 +1248,7 @@ fn save_grok_auth(
         entry.insert("expires_at".to_owned(), json!(rfc3339_ms(at.max(0) as u64)));
     }
     let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())? + "\n";
-    write_private(path, &text)
+    Ok(write_private(path, &text)?)
 }
 
 /// Replaces `path` with `text` atomically. The temporary file is made
@@ -1195,20 +1286,6 @@ fn write_private(path: &std::path::Path, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn rfc3339_ms(ms: u64) -> String {
-    let seconds = (ms / 1000) as i64;
-    let days = seconds.div_euclid(86_400);
-    let rem = seconds.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{:03}000Z",
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60,
-        ms % 1000
-    )
-}
-
 fn url_encode(value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -1222,35 +1299,31 @@ fn url_encode(value: &str) -> String {
     out
 }
 
-fn grok_from_billing(data: &Value, now_ms: u64) -> Result<(Vec<Metric>, String), String> {
+fn grok_from_billing(data: &Value) -> Collected {
     let config = data
         .get("config")
         .filter(|value| value.is_object())
-        .ok_or_else(|| "grok: 响应里没有额度".to_owned())?;
+        .ok_or_else(grok_no_quota)?;
     let period = config
         .get("currentPeriod")
         .filter(|value| value.is_object());
-    let label = match period
+    let window = match period
         .and_then(|period| period.get("type"))
         .and_then(Value::as_str)
     {
-        Some("USAGE_PERIOD_TYPE_WEEKLY") => "本周额度",
-        Some("USAGE_PERIOD_TYPE_MONTHLY") => "本月额度",
-        Some("USAGE_PERIOD_TYPE_DAILY") => "今日额度",
-        _ => "额度",
+        Some("USAGE_PERIOD_TYPE_WEEKLY") => Window::Weekly,
+        Some("USAGE_PERIOD_TYPE_MONTHLY") => Window::Monthly,
+        Some("USAGE_PERIOD_TYPE_DAILY") => Window::Daily,
+        _ => Window::Unspecified,
     };
     let mut metrics = Vec::new();
     if let Some(used) = config.get("creditUsagePercent").and_then(Value::as_f64) {
-        let detail = period
+        let reset = period
             .and_then(|period| period.get("end"))
             .and_then(Value::as_str)
-            .map(|end| reset_in(end, now_ms))
+            .map(reset_in)
             .unwrap_or_default();
-        metrics.push(Metric {
-            label: label.to_owned(),
-            remaining: Some((100.0 - used).max(0.0)),
-            detail,
-        });
+        metrics.push(Metric::new(window, Some(left(used)), reset));
     }
     if let Some(products) = config.get("productUsage").and_then(Value::as_array) {
         for product in products {
@@ -1261,17 +1334,24 @@ fn grok_from_billing(data: &Value, now_ms: u64) -> Result<(Vec<Metric>, String),
                 .get("product")
                 .and_then(Value::as_str)
                 .unwrap_or("Grok");
-            metrics.push(Metric {
-                label: grok_product(name),
-                remaining: Some((100.0 - used).max(0.0)),
-                detail: String::new(),
-            });
+            metrics.push(Metric::new(
+                Window::Product(grok_product(name)),
+                Some(left(used)),
+                Reset::Unknown,
+            ));
         }
     }
     if metrics.is_empty() {
-        return Err("grok: 响应里没有额度窗口".to_owned());
+        return Err(grok_no_quota());
     }
-    Ok((metrics, String::new()))
+    Ok((metrics, Vec::new()))
+}
+
+fn grok_no_quota() -> Text {
+    Text::new(
+        "grok: 响应里没有额度窗口",
+        "grok: no quota windows in the response",
+    )
 }
 
 fn grok_product(name: &str) -> String {
@@ -1288,25 +1368,24 @@ fn grok_product(name: &str) -> String {
 /// Cursor's dashboard reports the weekly allowance. The token is the Cursor
 /// app's login, read from its local state database.
 pub async fn grok_bot() -> Source {
-    let mut source = Source::empty("gb", "Grok Bot");
-    match fetch_grok_bot().await {
-        Ok((metrics, note)) => {
-            source.metrics = metrics;
-            source.note = note;
-        }
-        Err(error) => source.error = error,
-    }
-    source
+    Source::collected("gb", "Grok Bot", fetch_grok_bot().await)
+}
+
+fn cursor_signed_out() -> Text {
+    Text::new(
+        "grok bot: Cursor 未登录（打开 Cursor 登录）",
+        "grok bot: Cursor is signed out (sign in in Cursor)",
+    )
 }
 
 const GROK_BOT_USAGE_URL: &str =
     "https://api2.cursor.sh/aiserver.v1.DashboardService/GetSandUsageStatus";
 
-async fn fetch_grok_bot() -> Result<(Vec<Metric>, String), String> {
+async fn fetch_grok_bot() -> Collected {
     // `sqlite3` is a subprocess: keep it off the engine thread.
     let token = blocking(cursor_access_token)
         .await
-        .map_err(|e| format!("grok bot: {e}"))??;
+        .map_err(|e| Text::plain(format!("grok bot: {e}")))??;
     let request = HttpRequest::post(GROK_BOT_USAGE_URL, "{}")
         .header("Authorization", format!("Bearer {token}"))
         .header("Content-Type", "application/json")
@@ -1317,21 +1396,27 @@ async fn fetch_grok_bot() -> Result<(Vec<Metric>, String), String> {
     let status = response.status();
     let body = response.text();
     if status == 401 || status == 403 {
-        return Err("grok bot: Cursor 登录已过期（打开 Cursor 登录）".to_owned());
+        return Err(Text::new(
+            "grok bot: Cursor 登录已过期（打开 Cursor 登录）",
+            "grok bot: the Cursor login expired (sign in in Cursor)",
+        ));
     }
     if !(200..300).contains(&status) {
-        return Err(format!("grok bot: HTTP {status}"));
+        return Err(Text::plain(format!("grok bot: HTTP {status}")));
     }
     let value: Value = serde_json::from_str(&body).map_err(|e| format!("grok bot: {e}"))?;
-    grok_bot_from_usage(&value, unix_ms() as u64)
+    grok_bot_from_usage(&value)
 }
 
-fn cursor_access_token() -> Result<String, String> {
+fn cursor_access_token() -> Result<String, Text> {
     let path = cursor_state_db();
     if !path.is_file() {
-        return Err(format!(
-            "grok bot: {} 不存在（打开 Cursor 登录）",
-            path.display()
+        return Err(Text::new(
+            format!("grok bot: {} 不存在（打开 Cursor 登录）", path.display()),
+            format!(
+                "grok bot: {} does not exist (sign in in Cursor)",
+                path.display()
+            ),
         ));
     }
     let path = path.to_string_lossy();
@@ -1344,15 +1429,20 @@ fn cursor_access_token() -> Result<String, String> {
             "select value from ItemTable where key='cursorAuth/accessToken';",
         ],
     )
-    .map_err(|e| format!("grok bot: 读取 Cursor 登录: {e}"))?;
+    .map_err(|e| {
+        Text::new(
+            format!("grok bot: 读取 Cursor 登录: {}", e.zh()),
+            format!("grok bot: reading the Cursor login: {}", e.en()),
+        )
+    })?;
     let text = text.trim();
     if text.is_empty() {
-        return Err("grok bot: Cursor 未登录（打开 Cursor 登录）".to_owned());
+        return Err(cursor_signed_out());
     }
     let token =
         serde_json::from_str::<String>(text).unwrap_or_else(|_| text.trim_matches('"').to_owned());
     if token.trim().is_empty() {
-        return Err("grok bot: Cursor 未登录（打开 Cursor 登录）".to_owned());
+        return Err(cursor_signed_out());
     }
     Ok(token)
 }
@@ -1380,70 +1470,63 @@ fn default_cursor_state_db() -> std::path::PathBuf {
     base.join("Cursor/User/globalStorage/state.vscdb")
 }
 
-fn grok_bot_from_usage(data: &Value, now_ms: u64) -> Result<(Vec<Metric>, String), String> {
+fn grok_bot_from_usage(data: &Value) -> Collected {
     if data
         .get("usesPooledEnterpriseAllowance")
         .and_then(Value::as_bool)
         == Some(true)
     {
-        return Err("grok bot: 企业共享额度，没有个人周额度".to_owned());
+        return Err(Text::new(
+            "grok bot: 企业共享额度，没有个人周额度",
+            "grok bot: a pooled enterprise allowance has no personal weekly quota",
+        ));
     }
     if data.get("hasNonZeroIncludedLimit").and_then(Value::as_bool) == Some(false) {
-        return Err("grok bot: 当前套餐没有个人周额度".to_owned());
+        return Err(Text::new(
+            "grok bot: 当前套餐没有个人周额度",
+            "grok bot: this plan has no personal weekly quota",
+        ));
     }
     let used = data
         .get("usagePercent")
         .and_then(Value::as_f64)
-        .ok_or_else(|| "grok bot: 响应没有 usagePercent".to_owned())?;
-    let reset = data
-        .get("nextResetTimestampUtc")
-        .and_then(Value::as_str)
-        .unwrap_or("");
+        .ok_or_else(|| Text::plain("grok bot: no usagePercent in the response"))?;
     let available = data
         .get("hasAvailableUsage")
         .and_then(Value::as_bool)
         .unwrap_or(true);
-    let detail = if !available {
-        "已用完".to_owned()
-    } else if reset.is_empty() {
-        String::new()
+    let reset = if available {
+        data.get("nextResetTimestampUtc")
+            .and_then(Value::as_str)
+            .map(reset_in)
+            .unwrap_or_default()
     } else {
-        reset_in(reset, now_ms)
+        Reset::Exhausted
     };
-    let note = data
+    let notes = data
         .get("grokPlanLabel")
         .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_owned();
+        .filter(|plan| !plan.is_empty())
+        .map(|plan| Note::Plain(plan.to_owned()))
+        .into_iter()
+        .collect();
     Ok((
-        vec![Metric {
-            label: "本周额度".to_owned(),
-            remaining: Some((100.0 - used).max(0.0)),
-            detail,
-        }],
-        note,
+        vec![Metric::new(Window::Weekly, Some(left(used)), reset)],
+        notes,
     ))
 }
 
 // ---------------------------------------------------------------- opencode
 
 pub async fn opencode() -> Source {
-    let mut source = Source::empty("oc", "OpenCode Go");
-    match fetch_opencode().await {
-        Ok((metrics, note)) => {
-            source.metrics = metrics;
-            source.note = note;
-        }
-        Err(error) => source.error = error,
-    }
-    source
+    Source::collected("oc", "OpenCode Go", fetch_opencode().await)
 }
 
-async fn fetch_opencode() -> Result<(Vec<Metric>, String), String> {
+async fn fetch_opencode() -> Collected {
     // `opencode auth export` is a subprocess: keep it off the engine thread.
     let key = blocking(opencode_key)
         .await
-        .map_err(|e| format!("opencode: {e}"))??;
+        .map_err(|e| Text::plain(format!("opencode: {e}")))??;
     let request = HttpRequest::get("https://opencode.ai/zen/go/v1/usage")
         .header("Authorization", format!("Bearer {key}"))
         .header("Accept", "application/json");
@@ -1451,51 +1534,58 @@ async fn fetch_opencode() -> Result<(Vec<Metric>, String), String> {
     let status = response.status();
     let body = response.text();
     if status == 401 {
-        return Err("opencode: key 无效（401），重新执行 opencode auth login".to_owned());
+        return Err(Text::new(
+            "opencode: key 无效（401），重新执行 opencode auth login",
+            "opencode: invalid key (401), run opencode auth login again",
+        ));
     }
     if status == 403 {
-        return Err("opencode: key 没有额度接口权限（403）".to_owned());
+        return Err(Text::new(
+            "opencode: key 没有额度接口权限（403）",
+            "opencode: the key may not read usage (403)",
+        ));
     }
     if !(200..300).contains(&status) {
-        return Err(format!("opencode: HTTP {status}"));
+        return Err(Text::plain(format!("opencode: HTTP {status}")));
     }
     let value: Value = serde_json::from_str(&body).map_err(|e| format!("opencode: {e}"))?;
     opencode_from_usage(&value)
 }
 
 /// `GET /zen/go/v1/usage`: each window's `percent` is the share used.
-fn opencode_from_usage(value: &Value) -> Result<(Vec<Metric>, String), String> {
+fn opencode_from_usage(value: &Value) -> Collected {
     let mut metrics = Vec::new();
-    for (key, label) in [
-        ("rolling", "滚动窗口"),
-        ("weekly", "本周额度"),
-        ("monthly", "本月额度"),
+    for (key, name) in [
+        ("rolling", Window::Rolling),
+        ("weekly", Window::Weekly),
+        ("monthly", Window::Monthly),
     ] {
         let Some(window) = value.pointer(&format!("/usage/{key}")) else {
             continue;
         };
         let used = window.get("percent").and_then(Value::as_f64);
         let limited = window.get("status").and_then(Value::as_str) == Some("rate-limited");
-        let reset = window.get("resetsAt").and_then(Value::as_str).unwrap_or("");
-        metrics.push(Metric {
-            label: label.to_owned(),
-            remaining: used.map(|used| (100.0 - used).max(0.0)),
-            detail: if limited {
-                "已限流".to_owned()
-            } else if reset.is_empty() {
-                String::new()
-            } else {
-                format!("重置 {}", local_stamp(reset))
-            },
-        });
+        let reset = if limited {
+            Reset::RateLimited
+        } else {
+            window
+                .get("resetsAt")
+                .and_then(Value::as_str)
+                .map(reset_at)
+                .unwrap_or_default()
+        };
+        metrics.push(Metric::new(name, used.map(left), reset));
     }
     if metrics.is_empty() {
-        return Err("opencode: no windows in response".to_owned());
+        return Err(Text::new(
+            "opencode: 响应里没有额度窗口",
+            "opencode: no windows in the response",
+        ));
     }
-    Ok((metrics, String::new()))
+    Ok((metrics, Vec::new()))
 }
 
-fn opencode_key() -> Result<String, String> {
+fn opencode_key() -> Result<String, Text> {
     if let Ok(key) = std::env::var("OPENCODE_GO_KEY")
         && !key.trim().is_empty()
     {
@@ -1505,7 +1595,10 @@ fn opencode_key() -> Result<String, String> {
     let creds: Value =
         serde_json::from_str(&exported).map_err(|e| format!("opencode auth: {e}"))?;
     opencode_key_from_export(&creds).ok_or_else(|| {
-        "opencode: 没有可用的 key（opencode auth login 或设置 OPENCODE_GO_KEY）".to_owned()
+        Text::new(
+            "opencode: 没有可用的 key（opencode auth login 或设置 OPENCODE_GO_KEY）",
+            "opencode: no key (opencode auth login, or set OPENCODE_GO_KEY)",
+        )
     })
 }
 
@@ -1529,64 +1622,6 @@ fn opencode_key_from_export(creds: &Value) -> Option<String> {
         }
     }
     None
-}
-
-/// `2026-11-16T00:00:00.000Z` -> `11-16 08:00`
-fn local_stamp(timestamp: &str) -> String {
-    let Some(seconds) = parse_rfc3339(timestamp) else {
-        return timestamp.to_owned();
-    };
-    local_stamp_secs(seconds)
-}
-
-/// A Unix timestamp in seconds -> `11-16 08:00`.
-fn local_stamp_secs(seconds: i64) -> String {
-    let offset = local_offset_seconds();
-    let shifted = seconds + offset;
-    let days = shifted.div_euclid(86_400);
-    let rem = shifted.rem_euclid(86_400);
-    let (_, month, day) = civil_from_days(days);
-    format!(
-        "{:02}-{:02} {:02}:{:02}",
-        month,
-        day,
-        rem / 3600,
-        (rem % 3600) / 60
-    )
-}
-
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
-    (if m <= 2 { y + 1 } else { y }, m, d)
-}
-
-/// The machine's current offset from UTC in seconds. Asked of the C library
-/// on every call (no subprocess, no cache), so daylight saving and travel
-/// never leave the reset times an hour off. Safe on any thread.
-fn local_offset_seconds() -> i64 {
-    unsafe extern "C" {
-        // POSIX; the `libc` crate does not export it on every target.
-        fn tzset();
-    }
-    // SAFETY: `time` and `localtime_r` only write to the locals passed in;
-    // `tzset` re-reads the zone so a changed TZ is noticed.
-    unsafe {
-        tzset();
-        let now = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        if libc::localtime_r(&now, &mut tm).is_null() {
-            return 0;
-        }
-        tm.tm_gmtoff as i64
-    }
 }
 
 /// The newest release tag on GitHub, for the update hint.
@@ -1643,50 +1678,33 @@ pub fn is_newer(tag: &str, current: &str) -> bool {
 mod tests {
     use super::*;
 
-    const NOW_MS: u64 = 1_800_000_000_000;
+    const NOW: i64 = 1_800_000_000;
 
     fn at(offset_secs: i64) -> String {
-        rfc3339_ms((NOW_MS as i64 + offset_secs * 1000) as u64)
+        rfc3339_ms(((NOW + offset_secs) * 1000) as u64)
+    }
+
+    fn metric(window: Window, remaining: Option<f64>, reset: Reset) -> Metric {
+        Metric::new(window, remaining, reset)
     }
 
     #[test]
-    fn rfc3339_handles_fractions_and_offsets() {
-        assert_eq!(parse_rfc3339("1970-01-01T00:00:00Z"), Some(0));
-        assert_eq!(
-            parse_rfc3339("2026-11-16T15:47:13.515Z"),
-            Some(1_794_844_033)
-        );
-        assert_eq!(
-            parse_rfc3339("2026-11-16T23:47:13+08:00"),
-            parse_rfc3339("2026-11-16T15:47:13Z")
-        );
-        assert_eq!(
-            parse_rfc3339("2026-11-13T03:41:51.334138+00:00"),
-            parse_rfc3339("2026-11-13T03:41:51Z")
-        );
-        assert_eq!(
-            parse_rfc3339("2026-11-16T10:47:13-05:00"),
-            parse_rfc3339("2026-11-16T15:47:13Z")
-        );
-        assert_eq!(parse_rfc3339("not a time"), None);
-        assert_eq!(parse_rfc3339("2026-13-01T00:00:00Z"), None);
-        // What `rfc3339_ms` writes reads back.
-        assert_eq!(parse_rfc3339(&at(0)), Some((NOW_MS / 1000) as i64));
+    fn reset_times_keep_the_instant_not_words() {
+        assert_eq!(reset_in(&at(3600)), Reset::In(NOW + 3600));
+        assert_eq!(reset_at(&at(3600)), Reset::At(NOW + 3600));
+        assert_eq!(reset_in("garbage"), Reset::Unknown);
+        assert_eq!(reset_at(""), Reset::Unknown);
     }
 
     #[test]
-    fn reset_times_are_said_in_words() {
-        let in_words = |secs: i64| reset_in(&at(secs), NOW_MS);
-        assert_eq!(
-            in_words(2 * 86_400 + 15 * 3600 + 1800),
-            "2 天 15 小时后重置"
-        );
-        assert_eq!(in_words(3 * 3600 + 59), "3 小时后重置");
-        assert_eq!(in_words(25 * 60), "25 分钟后重置");
-        assert_eq!(in_words(30), "1 分钟后重置");
-        assert_eq!(in_words(0), "即将重置");
-        assert_eq!(in_words(-60), "即将重置");
-        assert_eq!(reset_in("garbage", NOW_MS), "");
+    fn windows_of_known_lengths_get_their_names() {
+        assert_eq!(Window::of_minutes(300), Window::FiveHour);
+        assert_eq!(Window::of_minutes(10_080), Window::Weekly);
+        assert_eq!(Window::of_minutes(1440), Window::Minutes(1440));
+        assert_eq!(Window::of_minutes(0), Window::Minutes(1));
+        assert!(Window::Session.is_short() && Window::Rolling.is_short());
+        assert!(!Window::Product("Grok Build".to_owned()).is_short());
+        assert!(Window::Weekly.is_weekly() && !Window::Monthly.is_weekly());
     }
 
     #[test]
@@ -1720,34 +1738,53 @@ mod tests {
              77%  Start fresh when you switch tasks · run /clear\n",
             false,
         );
-        let (metrics, note) = claude_from_output(&text).unwrap();
-        assert_eq!(metrics.len(), 2);
-        assert_eq!(metrics[0].label, "会话");
-        assert_eq!(metrics[0].remaining, Some(74.0));
-        assert_eq!(metrics[0].detail, "重置 Dec 2 3:10pm");
-        assert_eq!(metrics[1].label, "周 (all models)");
-        assert_eq!(metrics[1].remaining, Some(2.5));
-        assert_eq!(metrics[1].detail, "重置 Dec 2 1pm");
-        assert!(
-            note.starts_with("登录凭据 ") && note.ends_with(" 到期"),
-            "{note}"
+        let (metrics, notes) = claude_from_output(&text).unwrap();
+        assert_eq!(
+            metrics,
+            vec![
+                metric(
+                    Window::Session,
+                    Some(74.0),
+                    Reset::Said("Dec 2 3:10pm".to_owned())
+                ),
+                Metric {
+                    scope: Some("(all models)".to_owned()),
+                    ..metric(
+                        Window::Weekly,
+                        Some(2.5),
+                        Reset::Said("Dec 2 1pm".to_owned())
+                    )
+                },
+            ]
+        );
+        assert_eq!(
+            notes,
+            vec![Note::LoginExpires(
+                parse_rfc3339("2026-12-09T08:00:00Z").unwrap()
+            )]
         );
     }
 
     #[test]
     fn claude_errors_and_empty_summaries_are_errors() {
         let error = claude_from_output(&claude_output("Not logged in", true)).unwrap_err();
-        assert_eq!(error, "claude: Not logged in");
-        assert!(claude_from_output(&claude_output("Nothing here", false)).is_err());
+        assert_eq!(error, Text::plain("claude: Not logged in"));
+        let error = claude_from_output(&claude_output("Nothing here", false)).unwrap_err();
+        assert_eq!(error.en(), "claude: no limits in output");
         assert!(claude_from_output("not json").is_err());
     }
 
     #[test]
-    fn claude_usage_over_the_limit_is_zero_not_negative() {
-        let text = claude_output("Current session: 104% used · resets 5pm", false);
+    fn claude_usage_over_the_limit_is_zero_and_unknown_names_stay() {
+        let text = claude_output(
+            "Current session: 104% used · resets 5pm\nCurrent fortnight: 10% used",
+            false,
+        );
         let (metrics, _) = claude_from_output(&text).unwrap();
         assert_eq!(metrics[0].remaining, Some(0.0));
-        assert_eq!(metrics[0].detail, "重置 5pm");
+        assert_eq!(metrics[0].reset, Reset::Said("5pm".to_owned()));
+        assert_eq!(metrics[1].window, Window::Other("fortnight".to_owned()));
+        assert_eq!(metrics[1].reset, Reset::Unknown);
     }
 
     #[test]
@@ -1756,39 +1793,51 @@ mod tests {
             "status": "SUCCESS",
             "command": {"data": {"groups": [
                 {"name": "Gemini Models", "buckets": [
-                    {"window": "weekly", "remaining_fraction": 0.8, "reset_time": at(86_400 + 3600)},
-                    {"window": "5h", "remaining_fraction": 0.5, "reset_time": at(2 * 3600)}
+                    {"window": "weekly", "remaining_fraction": 0.8, "reset_time": at(90_000)},
+                    {"window": "5h", "remaining_fraction": 0.5, "reset_time": at(7200)}
                 ]},
                 {"name": "Claude and GPT", "buckets": [
-                    {"window": "5h", "remaining_fraction": 0.25, "disabled": true}
+                    {"window": "5h", "remaining_fraction": 0.25, "disabled": true},
+                    {"window": "yearly", "remaining_fraction": 1.0}
                 ]}
             ]}}
         });
-        let metrics = antigravity_from_quota(&quota, NOW_MS).unwrap();
-        assert_eq!(metrics.len(), 3);
-        assert_eq!(metrics[0].label, "周额度");
-        assert_eq!(metrics[0].remaining, Some(80.0));
-        assert_eq!(metrics[0].detail, "1 天 1 小时后重置");
-        assert_eq!(metrics[1].label, "5 小时");
-        assert_eq!(metrics[1].remaining, Some(50.0));
-        assert_eq!(metrics[2].label, "3P 5 小时");
-        assert_eq!(metrics[2].remaining, None);
-        assert_eq!(metrics[2].detail, "当前不适用");
+        let metrics = antigravity_from_quota(&quota).unwrap();
+        let third_party = |m: Metric| Metric {
+            group: Some("3P".to_owned()),
+            ..m
+        };
+        assert_eq!(
+            metrics,
+            vec![
+                metric(Window::Weekly, Some(80.0), Reset::In(NOW + 90_000)),
+                metric(Window::FiveHour, Some(50.0), Reset::In(NOW + 7200)),
+                third_party(metric(Window::FiveHour, None, Reset::NotApplicable)),
+                third_party(metric(
+                    Window::Other("yearly".to_owned()),
+                    Some(100.0),
+                    Reset::Unknown
+                )),
+            ]
+        );
     }
 
     #[test]
     fn antigravity_failures_are_errors() {
-        let error = antigravity_from_quota(&json!({"status": "ERROR"}), NOW_MS).unwrap_err();
-        assert_eq!(error, "agy: status ERROR");
+        let error = antigravity_from_quota(&json!({"status": "ERROR"})).unwrap_err();
+        assert_eq!(error, Text::plain("agy: status ERROR"));
         let empty = json!({"status": "SUCCESS", "command": {"data": {"groups": []}}});
-        assert!(antigravity_from_quota(&empty, NOW_MS).is_err());
+        assert!(antigravity_from_quota(&empty).is_err());
     }
 
     #[test]
     fn antigravity_credits_are_a_note() {
         let value = json!({"command": {"data": {"remaining_credits": 1200}}});
-        assert_eq!(antigravity_credits(&value), "AI credits 1200");
-        assert_eq!(antigravity_credits(&json!({})), "");
+        assert_eq!(
+            antigravity_credits(&value),
+            Some(Note::Plain("AI credits 1200".to_owned()))
+        );
+        assert_eq!(antigravity_credits(&json!({})), None);
     }
 
     #[test]
@@ -1797,19 +1846,15 @@ mod tests {
             "weekly": {"percent": 40, "status": "rate-limited", "resetsAt": at(3600)},
             "rolling": {"percent": 12, "status": "ok", "resetsAt": at(3600)}
         }});
-        let (metrics, note) = opencode_from_usage(&value).unwrap();
-        assert_eq!(metrics.len(), 2);
-        assert_eq!(metrics[0].label, "滚动窗口");
-        assert_eq!(metrics[0].remaining, Some(88.0));
-        assert!(
-            metrics[0].detail.starts_with("重置 "),
-            "{}",
-            metrics[0].detail
+        let (metrics, notes) = opencode_from_usage(&value).unwrap();
+        assert_eq!(
+            metrics,
+            vec![
+                metric(Window::Rolling, Some(88.0), Reset::At(NOW + 3600)),
+                metric(Window::Weekly, Some(60.0), Reset::RateLimited),
+            ]
         );
-        assert_eq!(metrics[1].label, "本周额度");
-        assert_eq!(metrics[1].remaining, Some(60.0));
-        assert_eq!(metrics[1].detail, "已限流");
-        assert!(note.is_empty());
+        assert!(notes.is_empty());
         assert!(opencode_from_usage(&json!({"usage": {}})).is_err());
     }
 
@@ -1898,44 +1943,39 @@ mod tests {
     }
 
     #[test]
-    fn local_offset_matches_the_system_clock() {
-        let text = run("date", &["+%z"]).unwrap();
-        let text = text.trim();
-        let sign = if text.starts_with('-') { -1 } else { 1 };
-        let (hh, mm) = text[1..].split_at(2);
-        let expected = sign * (hh.parse::<i64>().unwrap() * 3600 + mm.parse::<i64>().unwrap() * 60);
-        assert_eq!(local_offset_seconds(), expected);
-    }
-
-    #[test]
     fn codex_direct_usage_maps_windows_and_credits() {
-        let value: Value = serde_json::from_str(
-            r#"{
-                "plan_type": "plus",
-                "rate_limit": {
-                    "limit_reached": false,
-                    "primary_window": {
-                        "used_percent": 25,
-                        "limit_window_seconds": 18000,
-                        "reset_at": 1794423674
-                    },
-                    "secondary_window": {
-                        "used_percent": 9,
-                        "limit_window_seconds": 604800,
-                        "reset_at": 1794883835
-                    }
+        let value = json!({
+            "plan_type": "plus",
+            "rate_limit": {
+                "limit_reached": false,
+                "primary_window": {
+                    "used_percent": 25,
+                    "limit_window_seconds": 18000,
+                    "reset_at": 1794423674
                 },
-                "credits": {"has_credits": false, "unlimited": false, "balance": "0"}
-            }"#,
-        )
-        .unwrap();
-        let (metrics, note) = codex_from_direct(&value).unwrap();
-        assert_eq!(metrics.len(), 2);
-        assert_eq!(metrics[0].label, "5 小时");
-        assert_eq!(metrics[0].remaining, Some(75.0));
-        assert_eq!(metrics[1].label, "本周额度");
-        assert_eq!(metrics[1].remaining, Some(91.0));
-        assert_eq!(note, "Plus · credits 0");
+                "secondary_window": {
+                    "used_percent": 9,
+                    "limit_window_seconds": 604800,
+                    "reset_at": 1794883835
+                }
+            },
+            "credits": {"has_credits": false, "unlimited": false, "balance": "0"}
+        });
+        let (metrics, notes) = codex_from_direct(&value).unwrap();
+        assert_eq!(
+            metrics,
+            vec![
+                metric(Window::FiveHour, Some(75.0), Reset::At(1794423674)),
+                metric(Window::Weekly, Some(91.0), Reset::At(1794883835)),
+            ]
+        );
+        assert_eq!(
+            notes,
+            vec![
+                Note::Plain("Plus".to_owned()),
+                Note::Credits("0".to_owned())
+            ]
+        );
     }
 
     #[test]
@@ -1943,73 +1983,52 @@ mod tests {
         let value = json!({
             "rateLimitsByLimitId": {
                 "codex": {
-                    "planType": "plus",
+                    "planType": "prolite",
                     "rateLimitReachedType": null,
-                    "primary": {
-                        "usedPercent": 18,
-                        "windowDurationMins": 300,
-                        "resetsAt": 1794423674
-                    },
-                    "secondary": {
-                        "usedPercent": 8,
-                        "windowDurationMins": 10080,
-                        "resetsAt": 1794883835
-                    },
-                    "credits": {"hasCredits": false, "unlimited": false, "balance": "0"}
+                    "primary": {"usedPercent": 18, "windowDurationMins": 300, "resetsAt": 1794423674},
+                    "secondary": {"usedPercent": 8, "windowDurationMins": 10080, "resetsAt": 1794883835},
+                    "credits": {"hasCredits": false, "unlimited": true}
                 }
             }
         });
-        let (metrics, note) = codex_from_cli(&value).unwrap();
-        assert_eq!(metrics.len(), 2);
-        assert_eq!(metrics[0].label, "5 小时");
-        assert_eq!(metrics[0].remaining, Some(82.0));
-        assert_eq!(metrics[1].label, "本周额度");
-        assert_eq!(metrics[1].remaining, Some(92.0));
-        assert_eq!(note, "Plus · credits 0");
+        let (metrics, notes) = codex_from_cli(&value).unwrap();
+        assert_eq!(
+            metrics,
+            vec![
+                metric(Window::FiveHour, Some(82.0), Reset::At(1794423674)),
+                metric(Window::Weekly, Some(92.0), Reset::At(1794883835)),
+            ]
+        );
+        assert_eq!(
+            notes,
+            vec![Note::Plain("Pro Lite".to_owned()), Note::UnlimitedCredits]
+        );
     }
 
     #[test]
-    fn codex_marks_a_reached_limit() {
+    fn codex_marks_a_reached_limit_and_odd_windows() {
         let value = json!({
             "rate_limit": {
                 "limit_reached": true,
-                "primary_window": {
-                    "used_percent": 100,
-                    "limit_window_seconds": 18000,
-                    "reset_at": 1794423674
-                }
+                "primary_window": {"used_percent": 100, "limit_window_seconds": 7200},
+                "secondary_window": {"used_percent": 30}
             }
         });
-        let (metrics, _) = codex_from_direct(&value).unwrap();
-        assert_eq!(metrics[0].remaining, Some(0.0));
-        assert_eq!(metrics[0].detail, "已限流");
-    }
-
-    #[test]
-    fn codex_window_labels_follow_the_duration() {
-        assert_eq!(codex_window_label(18_000), "5 小时");
-        assert_eq!(codex_window_label(604_800), "本周额度");
-        assert_eq!(codex_window_label(86_400), "1 天");
-        assert_eq!(codex_window_label(7_200), "2 小时");
-        assert_eq!(codex_window_label(1_800), "30 分钟");
+        let (metrics, notes) = codex_from_direct(&value).unwrap();
+        assert_eq!(
+            metrics,
+            vec![
+                metric(Window::Minutes(120), Some(0.0), Reset::RateLimited),
+                metric(Window::Weekly, Some(70.0), Reset::RateLimited),
+            ]
+        );
+        assert!(notes.is_empty());
     }
 
     #[test]
     fn codex_usage_without_windows_is_an_error() {
         assert!(codex_from_direct(&json!({"rate_limit": {}})).is_err());
         assert!(codex_from_cli(&json!({})).is_err());
-    }
-
-    #[test]
-    fn codex_unlimited_credits_say_so() {
-        assert_eq!(
-            codex_credits(Some(&json!({"unlimited": true}))).as_deref(),
-            Some("credits 无限")
-        );
-        assert_eq!(
-            codex_credits(Some(&json!({"unlimited": false, "balance": "12"}))).as_deref(),
-            Some("credits 12")
-        );
     }
 
     #[test]
@@ -2028,21 +2047,44 @@ mod tests {
                 ]
             }
         });
-        let (metrics, note) = grok_from_billing(&value, 1_760_000_000_000).unwrap();
-        assert_eq!(metrics.len(), 3);
-        assert_eq!(metrics[0].label, "本周额度");
-        assert_eq!(metrics[0].remaining, Some(83.0));
-        assert_eq!(metrics[1].label, "Grok Build");
-        assert_eq!(metrics[1].remaining, Some(90.0));
-        assert_eq!(metrics[2].label, "Grok Chat");
-        assert_eq!(metrics[2].remaining, Some(93.0));
-        assert!(note.is_empty());
+        let (metrics, notes) = grok_from_billing(&value).unwrap();
+        let end = parse_rfc3339("2026-11-13T03:41:51Z").unwrap();
+        assert_eq!(
+            metrics,
+            vec![
+                metric(Window::Weekly, Some(83.0), Reset::In(end)),
+                metric(
+                    Window::Product("Grok Build".to_owned()),
+                    Some(90.0),
+                    Reset::Unknown
+                ),
+                metric(
+                    Window::Product("Grok Chat".to_owned()),
+                    Some(93.0),
+                    Reset::Unknown
+                ),
+            ]
+        );
+        assert!(notes.is_empty());
     }
 
     #[test]
-    fn grok_billing_without_usage_is_an_error() {
-        assert!(grok_from_billing(&json!({"config": {}}), 0).is_err());
-        assert!(grok_from_billing(&json!({}), 0).is_err());
+    fn grok_billing_periods_and_missing_usage() {
+        let daily = json!({"config": {
+            "currentPeriod": {"type": "USAGE_PERIOD_TYPE_DAILY"},
+            "creditUsagePercent": 50.0
+        }});
+        assert_eq!(
+            grok_from_billing(&daily).unwrap().0[0].window,
+            Window::Daily
+        );
+        let unknown = json!({"config": {"creditUsagePercent": 50.0}});
+        assert_eq!(
+            grok_from_billing(&unknown).unwrap().0[0].window,
+            Window::Unspecified
+        );
+        assert!(grok_from_billing(&json!({"config": {}})).is_err());
+        assert!(grok_from_billing(&json!({})).is_err());
     }
 
     #[test]
@@ -2054,24 +2096,57 @@ mod tests {
     #[test]
     fn grok_bot_usage_maps_the_weekly_percentage() {
         let value = json!({
-            "usagePercent": 7.359366,
-            "nextResetTimestampUtc": "2026-11-16T15:47:13.515Z",
+            "usagePercent": 7.5,
+            "nextResetTimestampUtc": at(86_400),
             "grokPlanLabel": "SuperGrok",
             "hasNonZeroIncludedLimit": true,
             "hasAvailableUsage": true
         });
-        let (metrics, note) = grok_bot_from_usage(&value, 1_760_000_000_000).unwrap();
-        assert_eq!(metrics.len(), 1);
-        assert_eq!(metrics[0].label, "本周额度");
-        let remaining = metrics[0].remaining.unwrap();
-        assert!((remaining - 92.640634).abs() < 0.001);
-        assert_eq!(note, "SuperGrok");
+        let (metrics, notes) = grok_bot_from_usage(&value).unwrap();
+        assert_eq!(
+            metrics,
+            vec![metric(Window::Weekly, Some(92.5), Reset::In(NOW + 86_400))]
+        );
+        assert_eq!(notes, vec![Note::Plain("SuperGrok".to_owned())]);
+
+        let used_up = json!({"usagePercent": 100.0, "hasAvailableUsage": false});
+        assert_eq!(
+            grok_bot_from_usage(&used_up).unwrap().0[0].reset,
+            Reset::Exhausted
+        );
     }
 
     #[test]
     fn grok_bot_without_an_individual_allowance_is_an_error() {
-        assert!(grok_bot_from_usage(&json!({"hasNonZeroIncludedLimit": false}), 0).is_err());
-        assert!(grok_bot_from_usage(&json!({"usesPooledEnterpriseAllowance": true}), 0).is_err());
-        assert!(grok_bot_from_usage(&json!({}), 0).is_err());
+        assert!(grok_bot_from_usage(&json!({"hasNonZeroIncludedLimit": false})).is_err());
+        assert!(grok_bot_from_usage(&json!({"usesPooledEnterpriseAllowance": true})).is_err());
+        assert!(grok_bot_from_usage(&json!({})).is_err());
+    }
+
+    #[test]
+    fn errors_say_both_languages() {
+        // Every Chinese message has an English one; no English one keeps CJK.
+        for error in [
+            codex_signed_out(),
+            codex_no_quota(),
+            grok_signed_out(),
+            grok_expired(),
+            grok_no_quota(),
+            cursor_signed_out(),
+        ] {
+            assert_ne!(error.zh(), error.en());
+            assert!(
+                !error.en().chars().any(|c| c > '\u{2e80}'),
+                "{}",
+                error.en()
+            );
+        }
+    }
+
+    #[test]
+    fn a_failed_collector_keeps_its_error() {
+        let source = Source::collected("cx", "Codex", Err(codex_signed_out()));
+        assert!(source.metrics.is_empty());
+        assert_eq!(source.error, Some(codex_signed_out()));
     }
 }

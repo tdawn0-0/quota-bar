@@ -11,6 +11,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use nsh_core::time::unix_ms;
 
+use crate::dates;
+use crate::quota::{Metric, Note, Reset, Window};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Lang {
     Zh,
@@ -128,70 +131,178 @@ pub fn ago(at_ms: f64) -> String {
     }
 }
 
-/// A window's label in the panel's language (`会话`, `5 小时`, `周 (all models)`).
-pub fn metric_label(label: &str) -> String {
-    if !is_english() {
-        return label.to_owned();
-    }
-    let mut text = label.to_owned();
-    for (zh, en) in [
-        ("3P 周额度", "3P weekly"),
-        ("3P 5 小时", "3P 5 hours"),
-        ("本周额度", "This week"),
-        ("本月额度", "This month"),
-        ("滚动窗口", "Rolling window"),
-        ("5 小时", "5 hours"),
-        ("周额度", "Weekly"),
-        ("月额度", "Monthly"),
-        ("会话", "Session"),
-        ("周", "Week"),
-        ("额度", "Quota"),
-    ] {
-        text = text.replace(zh, en);
-    }
-    text
+/// Words in both languages, said in whichever the panel speaks when they
+/// are shown. Made off the UI thread (errors), shown on it later, so a
+/// language switch never leaves an old error in the old language.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Text {
+    zh: String,
+    en: String,
 }
 
-/// A reset line in the panel's language (`1 天 18 小时后重置`, `重置 11-16 08:00`).
-pub fn metric_detail(detail: &str) -> String {
-    if !is_english() {
-        return detail.to_owned();
+impl Text {
+    pub fn new(zh: impl Into<String>, en: impl Into<String>) -> Self {
+        Self {
+            zh: zh.into(),
+            en: en.into(),
+        }
     }
-    if detail == "即将重置" {
-        return "resetting".to_owned();
+
+    /// The same words in both languages: a program's own message, a path,
+    /// an HTTP status.
+    pub fn plain(text: impl Into<String>) -> Self {
+        let text = text.into();
+        Self {
+            zh: text.clone(),
+            en: text,
+        }
     }
-    if detail == "当前不适用" {
-        return "Not applicable".to_owned();
+
+    pub fn zh(&self) -> &str {
+        &self.zh
     }
-    if let Some(rest) = detail.strip_prefix("登录凭据 ") {
-        return format!("Login expires {}", rest.trim_end_matches(" 到期"));
+
+    pub fn en(&self) -> &str {
+        &self.en
     }
-    if let Some(rest) = detail.strip_prefix("重置 ") {
-        return format!("resets {rest}");
+
+    /// In the panel's language.
+    pub fn get(&self) -> &str {
+        if is_english() { &self.en } else { &self.zh }
     }
-    if let Some(rest) = detail.strip_suffix("后重置") {
-        let (mut number, mut parts) = (String::new(), Vec::new());
-        for ch in rest.chars() {
-            if ch.is_ascii_digit() {
-                number.push(ch);
-            } else if ch == '天' {
-                parts.push(format!("{}d", std::mem::take(&mut number)));
-            } else if ch == '时' {
-                parts.push(format!("{}h", std::mem::take(&mut number)));
-            } else if ch == '钟' {
-                parts.push(format!("{}m", std::mem::take(&mut number)));
+}
+
+impl From<String> for Text {
+    fn from(text: String) -> Self {
+        Self::plain(text)
+    }
+}
+
+impl From<&str> for Text {
+    fn from(text: &str) -> Self {
+        Self::plain(text)
+    }
+}
+
+/// A window's label: `3P 5 小时`, `本周额度 (all models)`, `This week`.
+pub fn window_label(metric: &Metric) -> String {
+    let mut label = window_name(&metric.window);
+    if let Some(group) = &metric.group {
+        label = format!("{group} {label}");
+    }
+    if let Some(scope) = &metric.scope {
+        label = format!("{label} {scope}");
+    }
+    label
+}
+
+fn window_name(window: &Window) -> String {
+    let english = is_english();
+    match window {
+        Window::Session => tr("会话", "Session").to_owned(),
+        Window::FiveHour => tr("5 小时", "5 hours").to_owned(),
+        Window::Rolling => tr("滚动窗口", "Rolling window").to_owned(),
+        Window::Daily => tr("今日额度", "Today").to_owned(),
+        Window::Weekly => tr("本周额度", "This week").to_owned(),
+        Window::Monthly => tr("本月额度", "This month").to_owned(),
+        Window::Unspecified => tr("额度", "Quota").to_owned(),
+        Window::Minutes(minutes) => {
+            let (count, zh, en) = if minutes % 1440 == 0 {
+                (minutes / 1440, "天", "day")
+            } else if minutes % 60 == 0 {
+                (minutes / 60, "小时", "hour")
+            } else {
+                (*minutes, "分钟", "minute")
+            };
+            if english {
+                format!("{count} {en}{}", if count == 1 { "" } else { "s" })
+            } else {
+                format!("{count} {zh}")
             }
         }
-        if !parts.is_empty() {
-            return format!("resets in {}", parts.join(" "));
-        }
+        Window::Product(name) | Window::Other(name) => name.clone(),
     }
-    detail.to_owned()
 }
 
-/// A card's final line (`登录凭据 … 到期` and the like).
-pub fn note(note: &str) -> String {
-    metric_detail(note)
+/// When a window comes back, said at `now` (Unix seconds): a countdown is
+/// worked out when it is shown, so kept numbers never show a stale one.
+pub fn reset_text(reset: &Reset, now: i64) -> String {
+    let english = is_english();
+    match reset {
+        Reset::Unknown => String::new(),
+        Reset::In(at) => countdown(*at - now),
+        Reset::At(at) => {
+            let stamp = dates::local_stamp_secs(*at);
+            if english {
+                format!("resets {stamp}")
+            } else {
+                format!("重置 {stamp}")
+            }
+        }
+        Reset::Said(words) => {
+            if english {
+                format!("resets {words}")
+            } else {
+                format!("重置 {words}")
+            }
+        }
+        Reset::RateLimited => tr("已限流", "rate limited").to_owned(),
+        Reset::Exhausted => tr("已用完", "used up").to_owned(),
+        Reset::NotApplicable => tr("当前不适用", "not applicable").to_owned(),
+    }
+}
+
+/// `2 天 15 小时后重置` / `resets in 2d 15h`.
+fn countdown(seconds: i64) -> String {
+    if seconds <= 0 {
+        return tr("即将重置", "resetting").to_owned();
+    }
+    let minutes = seconds / 60;
+    let days = minutes / 1440;
+    let hours = (minutes % 1440) / 60;
+    let english = is_english();
+    if days > 0 {
+        if english {
+            format!("resets in {days}d {hours}h")
+        } else {
+            format!("{days} 天 {hours} 小时后重置")
+        }
+    } else if hours > 0 {
+        if english {
+            format!("resets in {hours}h")
+        } else {
+            format!("{hours} 小时后重置")
+        }
+    } else {
+        let minutes = minutes.max(1);
+        if english {
+            format!("resets in {minutes}m")
+        } else {
+            format!("{minutes} 分钟后重置")
+        }
+    }
+}
+
+/// A card's final line: `Plus · credits 0`, `登录凭据 11-16 08:00 到期`.
+pub fn notes_text(notes: &[Note]) -> String {
+    let english = is_english();
+    notes
+        .iter()
+        .map(|note| match note {
+            Note::Plain(text) => text.clone(),
+            Note::Credits(balance) => format!("credits {balance}"),
+            Note::UnlimitedCredits => tr("credits 无限", "unlimited credits").to_owned(),
+            Note::LoginExpires(at) => {
+                let stamp = dates::local_stamp_secs(*at);
+                if english {
+                    format!("Login expires {stamp}")
+                } else {
+                    format!("登录凭据 {stamp} 到期")
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 #[cfg(test)]
@@ -205,15 +316,106 @@ mod tests {
         assert_eq!(tr("额度", "Quota"), "额度");
         assert_eq!(ago(unix_ms()), "刚刚");
         assert_eq!(ago(unix_ms() - 180_000.0), "3 分钟前");
+        let error = Text::new("未登录", "signed out");
+        assert_eq!(error.get(), "未登录");
+        assert_eq!(Text::from("HTTP 500").get(), "HTTP 500");
+        for (zh, en) in labels() {
+            assert_eq!(zh, en.0, "{}", en.1);
+        }
+        for (reset, zh, _) in resets() {
+            assert_eq!(reset_text(&reset, NOW), zh);
+        }
+        assert_eq!(notes_text(&notes()), "Plus · credits 0 · credits 无限");
+
         choose(Some(Lang::En));
         assert_eq!(tr("额度", "Quota"), "Quota");
         assert_eq!(ago(unix_ms()), "just now");
         assert_eq!(ago(unix_ms() - 180_000.0), "3 min ago");
         assert_eq!(ago(unix_ms() - 7_200_000.0), "2 h ago");
-        assert_eq!(metric_label("周 (all models)"), "Week (all models)");
-        assert_eq!(metric_label("5 小时"), "5 hours");
-        assert_eq!(metric_detail("1 天 18 小时后重置"), "resets in 1d 18h");
-        assert_eq!(metric_detail("4 小时后重置"), "resets in 4h");
-        assert_eq!(metric_detail("重置 11-16 08:00"), "resets 11-16 08:00");
+        assert_eq!(error.get(), "signed out");
+        for (_, en) in labels() {
+            assert_eq!(window_label(&en.2), en.1);
+        }
+        for (reset, _, en) in resets() {
+            assert_eq!(reset_text(&reset, NOW), en);
+        }
+        assert_eq!(notes_text(&notes()), "Plus · credits 0 · unlimited credits");
+        // Nothing the panel shows for a window keeps a Chinese character.
+        for (_, en) in labels() {
+            assert!(!window_label(&en.2).chars().any(|c| c > '\u{2e80}'));
+        }
+    }
+
+    const NOW: i64 = 1_800_000_000;
+
+    fn metric(window: Window) -> Metric {
+        Metric::new(window, Some(50.0), Reset::Unknown)
+    }
+
+    /// (Chinese label, (it again, English label, metric)), worked out in
+    /// the language chosen when called.
+    fn labels() -> Vec<(String, (String, &'static str, Metric))> {
+        let mut third_party = metric(Window::FiveHour);
+        third_party.group = Some("3P".to_owned());
+        let mut claude_week = metric(Window::Weekly);
+        claude_week.scope = Some("(all models)".to_owned());
+        [
+            (metric(Window::Session), "会话", "Session"),
+            (third_party, "3P 5 小时", "3P 5 hours"),
+            (metric(Window::Rolling), "滚动窗口", "Rolling window"),
+            (metric(Window::Daily), "今日额度", "Today"),
+            (
+                claude_week,
+                "本周额度 (all models)",
+                "This week (all models)",
+            ),
+            (metric(Window::Monthly), "本月额度", "This month"),
+            (metric(Window::Unspecified), "额度", "Quota"),
+            (metric(Window::Minutes(1440)), "1 天", "1 day"),
+            (metric(Window::Minutes(120)), "2 小时", "2 hours"),
+            (metric(Window::Minutes(30)), "30 分钟", "30 minutes"),
+            (
+                metric(Window::Product("Grok Build".to_owned())),
+                "Grok Build",
+                "Grok Build",
+            ),
+        ]
+        .into_iter()
+        .map(|(metric, zh, en)| (window_label(&metric), (zh.to_owned(), en, metric)))
+        .collect()
+    }
+
+    fn resets() -> Vec<(Reset, &'static str, &'static str)> {
+        vec![
+            (Reset::Unknown, "", ""),
+            (
+                Reset::In(NOW + 2 * 86_400 + 15 * 3600 + 60),
+                "2 天 15 小时后重置",
+                "resets in 2d 15h",
+            ),
+            (
+                Reset::In(NOW + 3 * 3600 + 59),
+                "3 小时后重置",
+                "resets in 3h",
+            ),
+            (Reset::In(NOW + 30), "1 分钟后重置", "resets in 1m"),
+            (Reset::In(NOW - 5), "即将重置", "resetting"),
+            (
+                Reset::Said("Dec 2 3:10pm".to_owned()),
+                "重置 Dec 2 3:10pm",
+                "resets Dec 2 3:10pm",
+            ),
+            (Reset::RateLimited, "已限流", "rate limited"),
+            (Reset::Exhausted, "已用完", "used up"),
+            (Reset::NotApplicable, "当前不适用", "not applicable"),
+        ]
+    }
+
+    fn notes() -> Vec<Note> {
+        vec![
+            Note::Plain("Plus".to_owned()),
+            Note::Credits("0".to_owned()),
+            Note::UnlimitedCredits,
+        ]
     }
 }

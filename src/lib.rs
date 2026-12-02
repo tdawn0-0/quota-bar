@@ -7,6 +7,7 @@
 //! the compositor preserves the position chosen by dragging it.
 
 mod config;
+mod dates;
 mod i18n;
 #[cfg(target_os = "macos")]
 mod macos_tray;
@@ -326,7 +327,6 @@ fn refresh(store: Store) {
         prune(store);
     }
     let config = store.config.get();
-    let now = unix_ms() as u64;
 
     let enabled: Vec<&'static quota::Provider> = quota::PROVIDERS
         .iter()
@@ -344,10 +344,7 @@ fn refresh(store: Store) {
     // Start every enabled source at once; each lands in the panel as soon as
     // it is ready, so a slow CLI never holds a quick one back. A source whose
     // retry is still running is left to that retry.
-    let jobs: Vec<_> = enabled
-        .into_iter()
-        .filter_map(|provider| start_fetch(provider, now))
-        .collect();
+    let jobs: Vec<_> = enabled.into_iter().filter_map(start_fetch).collect();
     if jobs.is_empty() {
         return;
     }
@@ -378,7 +375,6 @@ thread_local! {
 /// dropped).
 fn start_fetch(
     provider: &'static quota::Provider,
-    now: u64,
 ) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<Source>>>>> {
     if !IN_FLIGHT.with(|running| running.borrow_mut().insert(provider.short)) {
         return None;
@@ -394,7 +390,7 @@ fn start_fetch(
         quota::Kind::Blocking(collect) => {
             let collect = *collect;
             // Started now, not when the task is first polled.
-            let job = blocking(move || collect(now));
+            let job = blocking(collect);
             Box::pin(async move {
                 let _landed = landed;
                 job.await.ok()
@@ -467,12 +463,12 @@ fn set_sources(store: Store, sources: Vec<Source>) {
 }
 
 fn keep_last(previous: Vec<Source>, mut source: Source) -> Source {
-    if !source.error.is_empty()
+    if source.error.is_some()
         && let Some(old) = previous.iter().find(|s| s.short == source.short)
         && !old.metrics.is_empty()
     {
         source.metrics = old.metrics.clone();
-        source.note = old.note.clone();
+        source.notes = old.notes.clone();
     }
     source
 }
@@ -553,11 +549,9 @@ fn window_remaining(source: &Source, five_hour: bool) -> Option<f64> {
         .iter()
         .filter(|metric| {
             if five_hour {
-                (metric.label.contains('5') && metric.label.contains("小时"))
-                    || metric.label == "会话"
-                    || metric.label.contains("滚动")
+                metric.window.is_short()
             } else {
-                metric.label.contains('周')
+                metric.window.is_weekly()
             }
         })
         .filter_map(|metric| metric.remaining)
@@ -739,7 +733,7 @@ fn retry_source(store: Store, short: &'static str) {
         return;
     };
     // Already running (a refresh, or a retry pressed twice): it will land.
-    let Some(job) = start_fetch(provider, unix_ms() as u64) else {
+    let Some(job) = start_fetch(provider) else {
         return;
     };
     spawn(async move {
@@ -1572,8 +1566,9 @@ fn header(store: Store) -> impl IntoElement {
 
 /// The size of a card, and where its text goes.
 fn card(store: Store, source: Source) -> impl IntoElement {
-    let error = !source.error.is_empty();
+    let error = source.error.is_some();
     let short = source.short;
+    let now = (unix_ms() / 1000.0) as i64;
     view()
         .flex_col()
         .flex_1()
@@ -1609,7 +1604,7 @@ fn card(store: Store, source: Source) -> impl IntoElement {
             view()
                 .flex_col()
                 .gap(px(6.0))
-                .children(source.metrics.iter().map(metric_row)),
+                .children(source.metrics.iter().map(|metric| metric_row(metric, now))),
         )
         .child(
             view()
@@ -1618,10 +1613,9 @@ fn card(store: Store, source: Source) -> impl IntoElement {
                 .justify_between()
                 .gap(px(6.0))
                 .child(
-                    text(if error {
-                        source.error.clone()
-                    } else {
-                        i18n::note(&source.note)
+                    text(match &source.error {
+                        Some(error) => error.get().to_owned(),
+                        None => i18n::notes_text(&source.notes),
                     })
                     .flex_1()
                     .text_size(px(10.0))
@@ -1943,7 +1937,9 @@ fn choice(
         }))
 }
 
-fn metric_row(metric: &quota::Metric) -> impl IntoElement {
+/// One window: label and percentage, a bar, and when it resets as of `now`
+/// (Unix seconds).
+fn metric_row(metric: &quota::Metric, now: i64) -> impl IntoElement {
     // Leave room for CJK fallback glyphs and device-pixel rounding. Natural
     // 11 px text can paint beyond its 15 px box at fractional display scales.
     let remaining = metric.remaining;
@@ -1958,7 +1954,7 @@ fn metric_row(metric: &quota::Metric) -> impl IntoElement {
                 .justify_between()
                 .items_center()
                 .child(
-                    text(i18n::metric_label(&metric.label))
+                    text(i18n::window_label(metric))
                         .text_size(px(11.0))
                         .line_height(px(18.0))
                         .text_color(move || theme().foreground),
@@ -1966,7 +1962,7 @@ fn metric_row(metric: &quota::Metric) -> impl IntoElement {
                 .child(
                     text(match remaining {
                         Some(value) => format!("{value:.0}%"),
-                        None => "不适用".to_owned(),
+                        None => tr("不适用", "N/A").to_owned(),
                     })
                     .text_size(px(11.0))
                     .line_height(px(18.0))
@@ -1990,7 +1986,7 @@ fn metric_row(metric: &quota::Metric) -> impl IntoElement {
                 ),
         )
         .child(
-            text(i18n::metric_detail(&metric.detail))
+            text(i18n::reset_text(&metric.reset, now))
                 .text_size(px(10.0))
                 .line_height(px(16.0))
                 .text_color(move || theme().muted_foreground),
@@ -2009,22 +2005,18 @@ mod tests {
         }
     }
 
+    use quota::Window::{FiveHour, Monthly, Product, Rolling, Session, Weekly};
+
     fn metric(remaining: Option<f64>) -> quota::Metric {
-        quota::Metric {
-            label: "周额度".to_owned(),
-            remaining,
-            detail: String::new(),
-        }
+        quota::Metric::new(quota::Window::Weekly, remaining, quota::Reset::Unknown)
     }
 
-    fn source(short: &'static str, metrics: &[(&str, f64)]) -> quota::Source {
+    fn source(short: &'static str, metrics: &[(quota::Window, f64)]) -> quota::Source {
         let mut source = quota::Source::empty(short, short);
         source.metrics = metrics
             .iter()
-            .map(|(label, remaining)| quota::Metric {
-                label: (*label).to_owned(),
-                remaining: Some(*remaining),
-                detail: String::new(),
+            .map(|(window, remaining)| {
+                quota::Metric::new(window.clone(), Some(*remaining), quota::Reset::Unknown)
             })
             .collect();
         source
@@ -2032,11 +2024,11 @@ mod tests {
 
     #[test]
     fn window_remaining_finds_each_providers_windows() {
-        let claude = source("cc", &[("会话", 74.0), ("周 (all models)", 3.0)]);
+        let claude = source("cc", &[(Session, 74.0), (Weekly, 3.0)]);
         assert_eq!(window_remaining(&claude, true), Some(74.0));
         assert_eq!(window_remaining(&claude, false), Some(3.0));
 
-        let codex = source("cx", &[("5 小时", 60.0), ("本周额度", 90.0)]);
+        let codex = source("cx", &[(FiveHour, 60.0), (Weekly, 90.0)]);
         assert_eq!(window_remaining(&codex, true), Some(60.0));
         assert_eq!(window_remaining(&codex, false), Some(90.0));
 
@@ -2044,24 +2036,24 @@ mod tests {
         let agy = source(
             "ag",
             &[
-                ("周额度", 80.0),
-                ("5 小时", 50.0),
-                ("3P 周额度", 70.0),
-                ("3P 5 小时", 20.0),
+                (Weekly, 80.0),
+                (FiveHour, 50.0),
+                (Weekly, 70.0),
+                (FiveHour, 20.0),
             ],
         );
         assert_eq!(window_remaining(&agy, true), Some(20.0));
         assert_eq!(window_remaining(&agy, false), Some(70.0));
 
-        let opencode = source(
-            "oc",
-            &[("滚动窗口", 88.0), ("本周额度", 60.0), ("本月额度", 10.0)],
-        );
+        let opencode = source("oc", &[(Rolling, 88.0), (Weekly, 60.0), (Monthly, 10.0)]);
         assert_eq!(window_remaining(&opencode, true), Some(88.0));
         assert_eq!(window_remaining(&opencode, false), Some(60.0));
 
         // Grok Build has no 5-hour window; its products are not weeks.
-        let grok = source("gk", &[("本周额度", 83.0), ("Grok Build", 5.0)]);
+        let grok = source(
+            "gk",
+            &[(Weekly, 83.0), (Product("Grok Build".to_owned()), 5.0)],
+        );
         assert_eq!(window_remaining(&grok, true), None);
         assert_eq!(window_remaining(&grok, false), Some(83.0));
     }
@@ -2075,7 +2067,7 @@ mod tests {
     fn low_alert_follows_the_tightest_window_once() {
         let mut seen = BTreeMap::new();
         // Grok Build has no 5-hour window: its weekly one must still alert.
-        let at = |left| [source("gk", &[("本周额度", left)])];
+        let at = |left| [source("gk", &[(Weekly, left)])];
         assert!(crossings(&mut seen, &at(40.0), ALL).is_empty());
         assert_eq!(
             crossings(&mut seen, &at(12.0), ALL),
@@ -2094,7 +2086,7 @@ mod tests {
     #[test]
     fn a_weekly_window_running_out_alerts_even_with_a_healthy_session() {
         let mut seen = BTreeMap::new();
-        let at = |week| [source("cc", &[("会话", 90.0), ("周 (all models)", week)])];
+        let at = |week| [source("cc", &[(Session, 90.0), (Weekly, week)])];
         crossings(&mut seen, &at(20.0), ALL);
         assert!(matches!(
             crossings(&mut seen, &at(3.0), ALL).as_slice(),
@@ -2105,7 +2097,7 @@ mod tests {
     #[test]
     fn reset_alert_follows_the_five_hour_window() {
         let mut seen = BTreeMap::new();
-        let at = |five| [source("cx", &[("5 小时", five), ("本周额度", 50.0)])];
+        let at = |five| [source("cx", &[(FiveHour, five), (Weekly, 50.0)])];
         crossings(&mut seen, &at(30.0), ALL);
         assert_eq!(
             crossings(&mut seen, &at(100.0), ALL),
@@ -2121,18 +2113,18 @@ mod tests {
     fn first_numbers_and_switched_off_alerts_stay_quiet() {
         let mut seen = BTreeMap::new();
         // Already low at launch: not a crossing.
-        assert!(crossings(&mut seen, &[source("oc", &[("滚动窗口", 5.0)])], ALL).is_empty());
+        assert!(crossings(&mut seen, &[source("oc", &[(Rolling, 5.0)])], ALL).is_empty());
 
         let off = config::Notify {
             low: false,
             reset: false,
         };
         let mut seen = BTreeMap::new();
-        crossings(&mut seen, &[source("oc", &[("滚动窗口", 50.0)])], off);
-        assert!(crossings(&mut seen, &[source("oc", &[("滚动窗口", 5.0)])], off).is_empty());
+        crossings(&mut seen, &[source("oc", &[(Rolling, 50.0)])], off);
+        assert!(crossings(&mut seen, &[source("oc", &[(Rolling, 5.0)])], off).is_empty());
         // Turned on later: the numbers seen while off are current, so no
         // alert fires for the crossing that already happened.
-        assert!(crossings(&mut seen, &[source("oc", &[("滚动窗口", 4.0)])], ALL).is_empty());
+        assert!(crossings(&mut seen, &[source("oc", &[(Rolling, 4.0)])], ALL).is_empty());
     }
 
     #[cfg(target_os = "macos")]
@@ -2188,15 +2180,14 @@ mod tests {
     fn merge_keeps_last_numbers_when_a_source_fails() {
         let mut old = quota::Source::empty("cc", "Claude Code");
         old.metrics = vec![metric(Some(40.0))];
-        old.note = "credits 0".to_owned();
+        old.notes = vec![quota::Note::Credits("0".to_owned())];
 
         let mut failed = quota::Source::empty("cc", "Claude Code");
-        failed.error = "claude: not logged in".to_owned();
+        failed.error = Some(i18n::Text::plain("claude: not logged in"));
 
-        let merged = keep_last(vec![old], failed);
-        assert_eq!(merged.metrics.len(), 1);
-        assert_eq!(merged.metrics[0].remaining, Some(40.0));
-        assert_eq!(merged.note, "credits 0");
-        assert!(merged.error.contains("not logged in"));
+        let merged = keep_last(vec![old.clone()], failed.clone());
+        assert_eq!(merged.metrics, old.metrics);
+        assert_eq!(merged.notes, old.notes);
+        assert_eq!(merged.error, failed.error);
     }
 }
