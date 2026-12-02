@@ -169,10 +169,10 @@ pub fn App() -> impl IntoElement {
     if std::env::var_os("QUOTA_BAR_NO_UPDATE").is_none() {
         set_timeout(Duration::from_secs(8), move || {
             spawn(async move {
-                if let Ok(tag) = quota::latest_release().await {
-                    if quota::is_newer(&tag, &app_version()) {
-                        store.update.set(Some(tag));
-                    }
+                if let Ok(tag) = quota::latest_release().await
+                    && quota::is_newer(&tag, &app_version())
+                {
+                    store.update.set(Some(tag));
                 }
             });
         });
@@ -434,13 +434,12 @@ fn set_sources(store: Store, sources: Vec<Source>) {
 }
 
 fn keep_last(previous: Vec<Source>, mut source: Source) -> Source {
-    if !source.error.is_empty() {
-        if let Some(old) = previous.iter().find(|s| s.short == source.short) {
-            if !old.metrics.is_empty() {
-                source.metrics = old.metrics.clone();
-                source.note = old.note.clone();
-            }
-        }
+    if !source.error.is_empty()
+        && let Some(old) = previous.iter().find(|s| s.short == source.short)
+        && !old.metrics.is_empty()
+    {
+        source.metrics = old.metrics.clone();
+        source.note = old.note.clone();
     }
     source
 }
@@ -606,11 +605,11 @@ fn show_panel(store: Store) {
     // A second launch is also a chance to put a status item that the menu
     // bar hid or cleared back.
     set_tray_menu(store);
-    if let Some(panel) = PANEL.with(|slot| slot.borrow().clone()) {
-        if panel.state().map(|state| state.visible).unwrap_or(false) {
-            panel.focus();
-            return;
-        }
+    if let Some(panel) = PANEL.with(|slot| slot.borrow().clone())
+        && panel.state().map(|state| state.visible).unwrap_or(false)
+    {
+        panel.focus();
+        return;
     }
     open_panel(store, None, false);
 }
@@ -944,17 +943,17 @@ fn glass_attributes(pinned: bool) -> WindowAttributes {
 /// A tray click closes an open panel and opens a closed one; a pinned panel
 /// stays and comes forward instead.
 fn toggle_panel(store: Store, bounds: Option<Bounds<Points>>, pinned: bool) {
-    if let Some(panel) = PANEL.with(|slot| slot.borrow().clone()) {
-        if panel.state().map(|state| state.visible).unwrap_or(false) {
-            if store.pinned.get() {
-                panel.focus();
-                return;
-            }
-            panel.close();
-            PANEL.with(|slot| *slot.borrow_mut() = None);
-            store.pinned.set(false);
+    if let Some(panel) = PANEL.with(|slot| slot.borrow().clone())
+        && panel.state().map(|state| state.visible).unwrap_or(false)
+    {
+        if store.pinned.get() {
+            panel.focus();
             return;
         }
+        panel.close();
+        PANEL.with(|slot| *slot.borrow_mut() = None);
+        store.pinned.set(false);
+        return;
     }
     open_panel(store, bounds, pinned);
 }
@@ -1619,7 +1618,7 @@ fn footer(store: Store) -> impl IntoElement {
                         .px(px(9.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
-                        .on_press(move || quit())
+                        .on_press(quit)
                         .child(
                             text(tr("退出", "Quit"))
                                 .text_size(px(11.0))

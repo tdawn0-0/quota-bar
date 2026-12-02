@@ -1365,10 +1365,10 @@ async fn fetch_opencode() -> Result<(Vec<Metric>, String), String> {
 }
 
 fn opencode_key() -> Result<String, String> {
-    if let Ok(key) = std::env::var("OPENCODE_GO_KEY") {
-        if !key.trim().is_empty() {
-            return Ok(key.trim().to_owned());
-        }
+    if let Ok(key) = std::env::var("OPENCODE_GO_KEY")
+        && !key.trim().is_empty()
+    {
+        return Ok(key.trim().to_owned());
     }
     let exported = run(&program("opencode"), &["auth", "export"])?;
     let creds: Value =
