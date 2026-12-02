@@ -71,8 +71,11 @@ git tag v1.2.0 && git push origin master v1.2.0
 `.github/workflows/release.yml` then:
 
 - **macOS (arm64):** runs fmt, clippy and the tests, packages the app with
-  `nsh package` (`scripts/package-macos.sh`), signs it with the Developer ID,
-  notarizes and staples the app and the disk image.
+  `nsh package` (`scripts/package-macos.sh`), signs the app and the disk
+  image with the Developer ID and submits both to Apple's notary service
+  without waiting (`NOTARY_WAIT=0`; a first submission can take over an
+  hour). Once Apple accepts, Gatekeeper finds the ticket online; nothing is
+  stapled.
 - **Linux (x86_64, Ubuntu 24.04):** runs the same checks and packages the
   `cargo build --release` binary (`scripts/package-linux.sh`). Not `nsh
   package`: its generated runner neither starts from `src/main.rs` (the

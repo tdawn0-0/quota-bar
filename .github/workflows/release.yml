@@ -2,7 +2,9 @@ name: release
 
 # Pushing a tag on master, as v1.2.0, releases that version: macOS arm64 and
 # Linux x86_64 are checked and packaged in parallel. macOS is signed with the
-# Developer ID and notarized (disk image); Linux is the cargo-built binary in
+# Developer ID and sent to Apple's notary service without waiting for it (a
+# first submission can take over an hour): once Apple accepts, Gatekeeper
+# finds the ticket online. Linux is the cargo-built binary in
 # a tarball with a .sha256. A tag with a suffix, as v1.2.0-rc.1, makes a
 # prerelease that the app's update hint (releases/latest) does not see. The
 # version comes from the tag, so nsh.json does not need changing first.
@@ -29,9 +31,8 @@ env:
 jobs:
   build-macos:
     runs-on: macos-26
-    # Building takes about 15 minutes; Apple's notary service usually a few
-    # more, but a first submission (or a busy day) can take over an hour.
-    timeout-minutes: 240
+    # Building takes about 15 minutes; notarization is not waited for.
+    timeout-minutes: 90
     # Holds the secrets, and hands them only to the tags above.
     environment: release
     steps:
@@ -156,7 +157,7 @@ jobs:
           security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH"
           security default-keychain -s "$KEYCHAIN_PATH"
-          NOTARY_PROFILE=quota-bar NOTARY_KEYCHAIN="$KEYCHAIN_PATH" \
+          NOTARY_PROFILE=quota-bar NOTARY_KEYCHAIN="$KEYCHAIN_PATH" NOTARY_WAIT=0 \
             DMG_PATH="$PWD/.nsh/out/QuotaBar-$VERSION-macos-arm64.dmg" \
             scripts/package-macos.sh
 
@@ -166,10 +167,13 @@ jobs:
           dmg=".nsh/out/QuotaBar-$VERSION-macos-arm64.dmg"
           app=".nsh/out/Quota Bar.app"
           test -s "$dmg"
-          # Nothing goes out that macOS would warn about.
-          xcrun stapler validate "$dmg"
-          xcrun stapler validate "$app"
+          # Signed with the Developer ID; notarization is not waited for, so
+          # there is no ticket to staple or validate here.
           codesign --verify --deep --strict "$app"
+          codesign --verify "$dmg"
+          info=$(codesign -dv "$app" 2>&1)
+          grep -q 'TeamIdentifier=[A-Z0-9]\{10\}' <<< "$info"
+          grep -q 'flags=.*runtime' <<< "$info"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$VERSION"
           (cd .nsh/out && shasum -a 256 "$(basename "$dmg")" > "$(basename "$dmg").sha256")
 

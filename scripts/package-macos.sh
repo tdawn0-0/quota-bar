@@ -10,7 +10,22 @@
 # NOTARY_KEYCHAIN names the keychain holding the notarytool profile when it
 # is not the login keychain (CI). With DMG_PATH the disk image is signed and
 # notarized too, so neither the image nor the app inside makes macOS warn.
+# NOTARY_WAIT=0 submits to Apple without waiting and staples nothing: once
+# Apple accepts, Gatekeeper finds the ticket online.
 set -eu
+
+# notarize FILE: submit FILE to Apple, then wait and staple it unless
+# NOTARY_WAIT=0.
+notarize() {
+    if [ "${NOTARY_WAIT:-1}" = 0 ]; then
+        xcrun notarytool submit "$1" \
+            --keychain-profile "$NOTARY_PROFILE" ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --no-wait
+    else
+        xcrun notarytool submit "$1" \
+            --keychain-profile "$NOTARY_PROFILE" ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --wait
+        xcrun stapler staple "${2:-$1}"
+    fi
+}
 
 cd "$(dirname "$0")/.."
 
@@ -42,9 +57,7 @@ fi
 if [ -n "${NOTARY_PROFILE:-}" ]; then
     mkdir -p .nsh/out/notarize
     ditto -c -k --keepParent "$APP" .nsh/out/notarize/QuotaBar.zip
-    xcrun notarytool submit .nsh/out/notarize/QuotaBar.zip \
-        --keychain-profile "$NOTARY_PROFILE" ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --wait
-    xcrun stapler staple "$APP"
+    notarize .nsh/out/notarize/QuotaBar.zip "$APP"
 fi
 
 if [ -n "${DMG_PATH:-}" ]; then
@@ -53,8 +66,6 @@ if [ -n "${DMG_PATH:-}" ]; then
         codesign --force --timestamp --sign "$CODESIGN_IDENTITY" "$DMG_PATH"
     fi
     if [ -n "${NOTARY_PROFILE:-}" ]; then
-        xcrun notarytool submit "$DMG_PATH" \
-            --keychain-profile "$NOTARY_PROFILE" ${NOTARY_KEYCHAIN:+--keychain "$NOTARY_KEYCHAIN"} --wait
-        xcrun stapler staple "$DMG_PATH"
+        notarize "$DMG_PATH"
     fi
 fi
