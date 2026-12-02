@@ -1624,56 +1624,6 @@ fn opencode_key_from_export(creds: &Value) -> Option<String> {
     None
 }
 
-/// The newest release tag on GitHub, for the update hint.
-pub async fn latest_release() -> Result<String, String> {
-    let request =
-        HttpRequest::get("https://api.github.com/repos/tdawn0-0/quota-bar/releases/latest")
-            .header("Accept", "application/vnd.github+json")
-            .header("User-Agent", "quota-bar");
-    let response = fetch(request)
-        .await
-        .map_err(|error| format!("update: {error}"))?;
-    let status = response.status();
-    if !(200..300).contains(&status) {
-        return Err(format!("update: HTTP {status}"));
-    }
-    let value: Value =
-        serde_json::from_str(&response.text()).map_err(|error| format!("update: {error}"))?;
-    value
-        .get("tag_name")
-        .and_then(Value::as_str)
-        .map(str::to_owned)
-        .ok_or_else(|| "update: no tag_name".to_owned())
-}
-
-/// Whether release `tag` is newer than the running `current` version.
-pub fn is_newer(tag: &str, current: &str) -> bool {
-    fn parts(text: &str) -> Vec<u64> {
-        text.trim()
-            .trim_start_matches('v')
-            .split('.')
-            .map(|part| {
-                part.chars()
-                    .take_while(char::is_ascii_digit)
-                    .collect::<String>()
-                    .parse()
-                    .unwrap_or(0)
-            })
-            .collect()
-    }
-    let (new, old) = (parts(tag), parts(current));
-    for index in 0..new.len().max(old.len()) {
-        let (new, old) = (
-            new.get(index).copied().unwrap_or(0),
-            old.get(index).copied().unwrap_or(0),
-        );
-        if new != old {
-            return new > old;
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1705,16 +1655,6 @@ mod tests {
         assert!(Window::Session.is_short() && Window::Rolling.is_short());
         assert!(!Window::Product("Grok Build".to_owned()).is_short());
         assert!(Window::Weekly.is_weekly() && !Window::Monthly.is_weekly());
-    }
-
-    #[test]
-    fn release_tags_compare_as_numbers() {
-        assert!(is_newer("v1.2.0", "1.0.0"));
-        assert!(is_newer("1.0.10", "1.0.9"));
-        assert!(is_newer("v2", "1.9.9"));
-        assert!(!is_newer("1.0.0", "1.0.0"));
-        assert!(!is_newer("v1.0", "1.0.0"));
-        assert!(!is_newer("0.9.9", "1.0.0"));
     }
 
     fn claude_output(result: &str, is_error: bool) -> String {
@@ -2148,5 +2088,31 @@ mod tests {
         let source = Source::collected("cx", "Codex", Err(codex_signed_out()));
         assert!(source.metrics.is_empty());
         assert_eq!(source.error, Some(codex_signed_out()));
+    }
+
+    #[test]
+    fn headline_takes_the_tightest_window() {
+        let mut source = Source::empty("ag", "Antigravity");
+        source.metrics = vec![
+            crate::test_support::metric(Some(80.0)),
+            crate::test_support::metric(Some(12.0)),
+            crate::test_support::metric(None),
+        ];
+        assert_eq!(source.headline(), Some(12.0));
+    }
+
+    #[test]
+    fn every_provider_has_a_unique_id_and_place() {
+        let ids: std::collections::HashSet<_> =
+            PROVIDERS.iter().map(|provider| provider.id).collect();
+        assert_eq!(ids.len(), PROVIDERS.len());
+
+        for (index, provider) in PROVIDERS.iter().enumerate() {
+            assert_eq!(Provider::position(provider.short), index);
+            assert_eq!(
+                Provider::by_short(provider.short).map(|found| found.id),
+                Some(provider.id)
+            );
+        }
     }
 }
