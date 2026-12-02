@@ -29,7 +29,9 @@ env:
 jobs:
   build-macos:
     runs-on: macos-26
-    timeout-minutes: 90
+    # Building takes about 15 minutes; Apple's notary service usually a few
+    # more, but a first submission (or a busy day) can take over an hour.
+    timeout-minutes: 240
     # Holds the secrets, and hands them only to the tags above.
     environment: release
     steps:
