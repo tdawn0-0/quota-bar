@@ -328,53 +328,86 @@ fn refresh(store: Store) {
     let config = store.config.get();
     let now = unix_ms() as u64;
 
-    // Start every enabled source at once; each lands in the panel as soon as
-    // it is ready, so a slow CLI never holds a quick one back.
-    let mut blocking_jobs = Vec::new();
-    let mut async_jobs = Vec::new();
-    for provider in quota::PROVIDERS
+    let enabled: Vec<&'static quota::Provider> = quota::PROVIDERS
         .iter()
         .filter(|provider| config.enabled(provider.id))
-    {
-        match &provider.kind {
-            quota::Kind::Blocking(collect) => {
-                let collect = *collect;
-                blocking_jobs.push(blocking(move || collect(now)));
-            }
-            quota::Kind::Async(collect) => {
-                let collect = *collect;
-                async_jobs.push(collect());
-            }
-        }
-    }
+        .collect();
 
     // Nothing enabled: drop what was shown and stay idle.
-    if blocking_jobs.is_empty() && async_jobs.is_empty() {
+    if enabled.is_empty() {
         set_sources(store, Vec::new());
         store.updated.set(unix_ms());
         store.pending.set(false);
         return;
     }
 
+    // Start every enabled source at once; each lands in the panel as soon as
+    // it is ready, so a slow CLI never holds a quick one back. A source whose
+    // retry is still running is left to that retry.
+    let jobs: Vec<_> = enabled
+        .into_iter()
+        .filter_map(|provider| start_fetch(provider, now))
+        .collect();
+    if jobs.is_empty() {
+        return;
+    }
+
     store.busy.set(true);
     // Each source lands as soon as it answers; the last one closes the batch.
-    let left = Rc::new(Cell::new(async_jobs.len() + blocking_jobs.len()));
-    for job in async_jobs {
+    let left = Rc::new(Cell::new(jobs.len()));
+    for job in jobs {
         let left = Rc::clone(&left);
         spawn(async move {
-            upsert(store, job.await);
-            finish(store, &left);
-        });
-    }
-    for job in blocking_jobs {
-        let left = Rc::clone(&left);
-        spawn(async move {
-            if let Ok(source) = job.await {
+            if let Some(source) = job.await {
                 upsert(store, source);
             }
             finish(store, &left);
         });
     }
+}
+
+thread_local! {
+    /// Providers with a fetch running. A second fetch of the same one would
+    /// run its CLI twice, or spend Grok's refresh token twice at once.
+    static IN_FLIGHT: RefCell<std::collections::BTreeSet<&'static str>> =
+        const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+/// Starts one provider's fetch, or `None` when one is already running. The
+/// provider counts as running until the returned future finishes (or is
+/// dropped).
+fn start_fetch(
+    provider: &'static quota::Provider,
+    now: u64,
+) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = Option<Source>>>>> {
+    if !IN_FLIGHT.with(|running| running.borrow_mut().insert(provider.short)) {
+        return None;
+    }
+    struct Landed(&'static str);
+    impl Drop for Landed {
+        fn drop(&mut self) {
+            IN_FLIGHT.with(|running| running.borrow_mut().remove(self.0));
+        }
+    }
+    let landed = Landed(provider.short);
+    Some(match &provider.kind {
+        quota::Kind::Blocking(collect) => {
+            let collect = *collect;
+            // Started now, not when the task is first polled.
+            let job = blocking(move || collect(now));
+            Box::pin(async move {
+                let _landed = landed;
+                job.await.ok()
+            })
+        }
+        quota::Kind::Async(collect) => {
+            let job = collect();
+            Box::pin(async move {
+                let _landed = landed;
+                Some(job.await)
+            })
+        }
+    })
 }
 
 /// Marks one source of the current batch done; the last one ends the refresh.
@@ -705,27 +738,17 @@ fn retry_source(store: Store, short: &'static str) {
     let Some(provider) = quota::Provider::by_short(short) else {
         return;
     };
-    let now = unix_ms() as u64;
-    match &provider.kind {
-        quota::Kind::Blocking(collect) => {
-            let collect = *collect;
-            spawn(async move {
-                if let Ok(source) = blocking(move || collect(now)).await {
-                    upsert(store, source);
-                    store.updated.set(unix_ms());
-                    notify_crossings(store);
-                }
-            });
+    // Already running (a refresh, or a retry pressed twice): it will land.
+    let Some(job) = start_fetch(provider, unix_ms() as u64) else {
+        return;
+    };
+    spawn(async move {
+        if let Some(source) = job.await {
+            upsert(store, source);
+            store.updated.set(unix_ms());
+            notify_crossings(store);
         }
-        quota::Kind::Async(collect) => {
-            let collect = *collect;
-            spawn(async move {
-                upsert(store, collect().await);
-                store.updated.set(unix_ms());
-                notify_crossings(store);
-            });
-        }
-    }
+    });
 }
 
 /// Warns when a provider falls under 15% and when a 5-hour window is back to

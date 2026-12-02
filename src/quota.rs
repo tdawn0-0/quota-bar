@@ -1157,15 +1157,42 @@ fn save_grok_auth(
         entry.insert("expires_at".to_owned(), json!(rfc3339_ms(at.max(0) as u64)));
     }
     let text = serde_json::to_string_pretty(&value).map_err(|e| e.to_string())? + "\n";
-    let temp = path.with_file_name(format!(".auth.json.quota-bar.{}", std::process::id()));
-    std::fs::write(&temp, text).map_err(|e| format!("{}: {e}", temp.display()))?;
+    write_private(path, &text)
+}
+
+/// Replaces `path` with `text` atomically. The temporary file is made
+/// owner-only from the start, so the tokens are never readable by others,
+/// and is named per write, so two writes in one process cannot collide.
+fn write_private(path: &std::path::Path, text: &str) -> Result<(), String> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = path.with_file_name(format!(
+        ".{name}.quota-bar.{}.{}",
+        std::process::id(),
+        WRITES.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| format!("{}: {e}", temp.display()))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    std::fs::rename(&temp, path).map_err(|e| format!("{}: {e}", path.display()))
+    let written = options
+        .open(&temp)
+        .and_then(|mut file| {
+            file.write_all(text.as_bytes())?;
+            file.sync_all()
+        })
+        .and_then(|()| std::fs::rename(&temp, path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temp);
+        return Err(format!("{}: {error}", path.display()));
+    }
+    Ok(())
 }
 
 fn rfc3339_ms(ms: u64) -> String {
@@ -1799,6 +1826,25 @@ mod tests {
         );
         assert_eq!(opencode_key_from_export(&json!([])), None);
         assert_eq!(opencode_key_from_export(&json!({})), None);
+    }
+
+    #[test]
+    fn private_writes_are_owner_only_and_leave_no_temp_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("quota-bar-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("auth.json");
+        std::fs::write(&path, "old").unwrap();
+        write_private(&path, "{\"a\":1}\n").unwrap();
+        write_private(&path, "{\"a\":2}\n").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        let entries = std::fs::read_dir(&dir).unwrap().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, "{\"a\":2}\n");
+        assert_eq!(mode, 0o600);
+        assert_eq!(entries, 1);
     }
 
     #[test]
